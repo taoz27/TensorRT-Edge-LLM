@@ -90,6 +90,10 @@ _VISUAL_REGISTRY: dict[str, str] = {
     "qwen3_omni_next": "qwen3_omni_next",
     "qwen3_5": "qwen3_5",
     "qwen3_5_moe": "qwen3_5",
+    # Qwen-Drive: byte-identical Qwen3.5 visual tower nested under vlm_config;
+    # the export path pre-remaps ``vlm.model.visual.*`` weights and lifts the
+    # nested sub-configs, so the plain qwen3_5 family builds it as-is.
+    "qwen_drive": "qwen3_5",
     "qwen2_5_vl": "qwen2_5_vl",
     "internvl_chat": "internvl3",
     "internvl": "internvl3_5",
@@ -198,7 +202,7 @@ def _get_visual_config(model_type: str, config: dict) -> dict:
     """Extract visual encoder sub-config from the full model config."""
     if model_type in ("qwen3_vl", "qwen3_omni", "qwen3_omni_moe",
                       "qwen3_omni_next", "qwen3_5", "qwen3_5_moe",
-                      "qwen2_5_vl"):
+                      "qwen2_5_vl", "qwen_drive"):
         # Qwen3-Omni (dense + MoE) / Qwen3-Next Omni store vision_config nested under
         # thinker_config; other Qwen VL variants keep it at the root.
         return (config.get("vision_config")

@@ -62,6 +62,11 @@ inline ModelType stringToModelType(std::string const& modelTypeStr)
         return ModelType::QWEN3_VL;
     if (modelTypeStr == "qwen3_5" || modelTypeStr == "qwen3_5_vision")
         return ModelType::QWEN3_5;
+    // Qwen-Drive: byte-identical Qwen3.5 visual tower; keep the model's own
+    // tag in the exported config for identification while reusing the
+    // QWEN3_5 runner/builder paths.
+    if (modelTypeStr == "qwen_drive" || modelTypeStr == "qwen_drive_vision")
+        return ModelType::QWEN3_5;
     if (modelTypeStr == "qwen3_omni" || modelTypeStr == "qwen3_omni_thinker" || modelTypeStr == "qwen3_omni_text"
         || modelTypeStr == "qwen3_asr_thinker" || modelTypeStr == "qwen3_omni_audio_encoder")
         return ModelType::QWEN3_OMNI_AUDIO_ENCODER;

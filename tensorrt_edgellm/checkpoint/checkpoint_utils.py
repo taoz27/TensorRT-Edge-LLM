@@ -207,6 +207,28 @@ def _promote_alpamayo_llm_config(root: Dict[str, Any]) -> Dict[str, Any]:
     return llm
 
 
+def _promote_qwen_drive_llm_config(root: Dict[str, Any]) -> Dict[str, Any]:
+    """For Qwen-Drive: promote ``vlm_config.text_config`` to the LLM dict.
+
+    The Qwen-Drive root config.json embeds the complete VLM (a Qwen3.5) under
+    ``vlm_config``; its ``text_config`` is already a full ``qwen3_5_text``
+    config, so it is returned as-is — its model_type routes to the registered
+    Qwen3_5CausalLM without any normalization.  ``vision_config`` is lifted
+    to the root in place so downstream readers that only look at the top level
+    (``write_runtime_artifacts`` and the visual export path) find it.
+    """
+    vlm = root.get("vlm_config")
+    text_cfg = vlm.get("text_config") if isinstance(vlm, dict) else None
+    if not isinstance(text_cfg, dict):
+        raise ValueError(
+            "qwen_drive config.json must nest the Qwen3.5 VLM text config "
+            "under 'vlm_config.text_config'")
+    if "vision_config" not in root and isinstance(vlm.get("vision_config"),
+                                                  dict):
+        root["vision_config"] = vlm["vision_config"]
+    return dict(text_cfg)
+
+
 def load_checkpoint_config_dicts(
         model_dir: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Return ``(root_dict, llm_dict)`` from the checkpoint config.
@@ -256,6 +278,9 @@ def load_checkpoint_config_dicts(
     # the text sub-config so downstream sees a standard Qwen3-VL text config.
     if root.get("model_type") == "alpamayo_r1":
         llm = _promote_alpamayo_llm_config(root)
+    elif root.get("model_type") == "qwen_drive":
+        # Qwen-Drive: the Qwen3.5 VLM is embedded under vlm_config.
+        llm = _promote_qwen_drive_llm_config(root)
     else:
         llm = _promote_llm_subconfig(config, root)
 

@@ -125,6 +125,7 @@ _VLM_MODEL_TYPES = frozenset([
     "gemma4",
     "gemma4_unified",
     "alpamayo_r1",
+    "qwen_drive",
     "muse_glimmer",
     *_NEMOTRON_OMNI_MODEL_TYPES,
 ])
@@ -2050,7 +2051,7 @@ def _export_visual(model_dir: str, visual_out_dir: str, weights: dict,
             "model_type"] = "qwen3_omni_vision_encoder"
     if model_type in ("qwen2_5_vl", "qwen3_vl", "qwen3_omni", "qwen3_omni_moe",
                       "qwen3_omni_next", "qwen3_5", "qwen3_5_moe",
-                      "cosmos3_edge", "muse_glimmer"):
+                      "cosmos3_edge", "muse_glimmer", "qwen_drive"):
         # C++ QwenViTRunner reads these token IDs and rope_theta from config.json.
         # For Qwen3-VL the token IDs are at the root level, but vocab_size and
         # rope_theta live inside text_config.  Fall back to text_config for any
@@ -2284,6 +2285,48 @@ def _export_alpamayo_visual(model_dir: str, visual_out_dir: str, weights: dict,
                    dtype,
                    model_config=model_config)
     _save_alpamayo_visual_processor(config, visual_out_dir)
+
+
+def _export_qwen_drive_visual(model_dir: str, visual_out_dir: str,
+                              weights: dict, config: dict,
+                              dtype: "torch.dtype",
+                              model_config: "ModelConfig") -> None:
+    """Export the Qwen-Drive visual tower (a Qwen3.5 ViT under ``vlm_config``).
+
+    Qwen-Drive checkpoints nest the whole VLM under ``vlm_config`` and prefix
+    every tensor with ``vlm.``.  Build a config where the Qwen3.5 sub-configs
+    (text_config / vision_config / modality token IDs) are lifted to the top
+    level so ``_export_visual``'s existing lookups all hit, and remap the
+    visual weights to the ``model.visual.*`` prefix the Qwen3.5 build function
+    loads with.
+    """
+    vlm_cfg = config.get("vlm_config", {})
+    if not isinstance(vlm_cfg, dict) or not vlm_cfg.get("vision_config"):
+        raise SystemExit(
+            "qwen_drive config.json must nest the Qwen3.5 VLM under "
+            "'vlm_config' (with 'vision_config')")
+    vis_config = dict(config)
+    vis_config["text_config"] = vlm_cfg.get("text_config", {})
+    vis_config["vision_config"] = vlm_cfg["vision_config"]
+    for key in ("vision_start_token_id", "vision_end_token_id",
+                "image_token_id", "video_token_id"):
+        if key in vlm_cfg and key not in vis_config:
+            vis_config[key] = vlm_cfg[key]
+
+    # Remap ``vlm.model.visual.*`` → ``model.visual.*`` (Alpamayo-style).
+    vis_weights = {
+        (k.replace("vlm.model.visual.", "model.visual.", 1)
+         if k.startswith("vlm.model.visual.") else k): v
+        for k, v in weights.items()
+    }
+
+    _export_visual(model_dir,
+                   visual_out_dir,
+                   vis_weights,
+                   vis_config,
+                   "qwen_drive",
+                   dtype,
+                   model_config=model_config)
 
 
 def _export_audio(model_dir: str,
@@ -4808,6 +4851,14 @@ def main() -> None:
                                     config,
                                     dtype,
                                     model_config=_get_model_config())
+            return
+        if model_type == "qwen_drive":
+            _export_qwen_drive_visual(model_dir,
+                                      out,
+                                      _get_weights(),
+                                      config,
+                                      dtype,
+                                      model_config=_get_model_config())
             return
         _export_visual(model_dir,
                        out,
