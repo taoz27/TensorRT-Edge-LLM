@@ -329,3 +329,10 @@ tests:
   - tests/python-unittests/test_pi05_action_comparator.py::test_a_bad_second_entry_is_not_diluted_by_a_good_first
   - tests/python-unittests/test_pi05_action_comparator.py::test_a_single_entry_passes
   - tests/python-unittests/test_pi05_action_comparator.py::test_every_entry_must_clear_the_ceiling
+
+  # Qwen-Drive planning trajectory comparator tests
+  - tests/python-unittests/test_qwen_drive_planner_comparator.py::test_a_bad_second_entry_is_not_diluted_by_a_good_first
+  - tests/python-unittests/test_qwen_drive_planner_comparator.py::test_a_single_entry_passes
+  - tests/python-unittests/test_qwen_drive_planner_comparator.py::test_every_entry_must_clear_the_heading_ceiling
+  - tests/python-unittests/test_qwen_drive_planner_comparator.py::test_non_finite_entries_fail
+  - tests/python-unittests/test_qwen_drive_planner_comparator.py::test_shape_mismatch_fails

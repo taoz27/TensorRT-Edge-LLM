@@ -227,6 +227,8 @@ def infer_checkpoint_export_model_type(param_str: str) -> ModelType:
 
     if base.startswith("Alpamayo"):
         return ModelType.VLA
+    if base.startswith("Qwen-Drive"):
+        return ModelType.VLA
     if base.startswith("Qwen3-ASR"):
         return ModelType.ASR
     if base.startswith("Qwen3-TTS"):
@@ -494,6 +496,11 @@ class TestConfig:
 
     max_kv_cache_capacity: Optional[int] = None
 
+    # Qwen-Drive planning-expert weight variant: None means the checkpoint
+    # default (planner-sft); "rl" selects the planner-rl checkpoint. Set by
+    # the ``planning`` / ``planning-rl`` parameter tokens.
+    planner_weights: Optional[str] = None
+
     # Context-reuse options
     max_kv_pool_pages: Optional[int] = None
     context_reuse: Optional[bool] = None
@@ -750,6 +757,12 @@ class TestConfig:
                       is_required=False),
         ParameterSpec("max_kv_cache_capacity",
                       "mxkvc", {
+                          TaskType.EXPORT, TaskType.BUILD, TaskType.E2E_BENCH,
+                          TaskType.INFERENCE
+                      }, {ModelType.VLA},
+                      is_required=False),
+        ParameterSpec("planner_weights",
+                      "planning", {
                           TaskType.EXPORT, TaskType.BUILD, TaskType.E2E_BENCH,
                           TaskType.INFERENCE
                       }, {ModelType.VLA},
@@ -1066,6 +1079,16 @@ class TestConfig:
                 parsed_params['max_image_tokens_per_image'] = int(part[6:])
             elif part.startswith('mxkvc'):
                 parsed_params['max_kv_cache_capacity'] = int(part[5:])
+            # planning[-rl]: Qwen-Drive planner weight variant. Bare
+            # ``planning`` pins planner-sft (same weights as the default
+            # export); ``planning-rl`` consumes the following ``rl`` token and
+            # selects the planner-rl checkpoint.
+            elif part == 'planning':
+                parsed_params['planner_weights'] = 'sft'
+                if i + 1 < len(remaining_parts) and remaining_parts[i +
+                                                                    1] == 'rl':
+                    i += 1
+                    parsed_params['planner_weights'] = 'rl'
             elif part.startswith('mxkvp'):
                 parsed_params['max_kv_pool_pages'] = int(part[5:])
             elif part.startswith('mxlr'):
@@ -2039,7 +2062,10 @@ class TestConfig:
         return os.path.join(self.get_onnx_base_dir(), f"code2wav-{p}")
 
     def get_action_onnx_dir(self) -> str:
-        return os.path.join(self.get_onnx_base_dir(), "action-fp16")
+        name = "action-fp16"
+        if self.planner_weights == "rl":
+            name += "-rl"
+        return os.path.join(self.get_onnx_base_dir(), name)
 
     def get_action_engine_dir(self) -> str:
         # action_build appends /action to --engineDir, so passing
@@ -2050,6 +2076,10 @@ class TestConfig:
 
     def get_alpamayo_dataset_dir(self) -> str:
         # Resolves $ALPAMAYO_DATASET_DIR to the active test_case's folder.
+        return os.path.dirname(self.get_test_case_file())
+
+    def get_qwen_drive_dataset_dir(self) -> str:
+        # Resolves $QWEN_DRIVE_DATASET_DIR to the active test_case's folder.
         return os.path.dirname(self.get_test_case_file())
 
     def get_draft_onnx_model_id(self) -> str:
@@ -2225,6 +2255,10 @@ class TestConfig:
                  f"-mxpiit{self.max_image_tokens_per_image}")
         if self.trt_native_attn:
             name += "-trt11"
+        # The planning-rl variant keeps its action engine separate from the
+        # planner-sft engine built into the base visual engine dir.
+        if self.planner_weights == "rl":
+            name += "-planning-rl"
         return os.path.join(self.get_engine_base_dir(), name)
 
     def get_multimodal_engine_dir(self) -> str:
@@ -2313,6 +2347,8 @@ class TestConfig:
             f"{self.edgellm_data_dir}/updated_datasets/alpamayo_action_chat/input.json",
             "alpamayo_action_644":
             f"{self.edgellm_data_dir}/updated_datasets/alpamayo_eval_dataset/input.json",
+            "qwen_drive_planning_direct":
+            f"{self.edgellm_data_dir}/updated_datasets/qwen_drive_planning/input.json",
             "mtbench":
             f"{self.edgellm_data_dir}/updated_datasets/updated_MTBench/{mtbench_dataset}",
             "mmmu":

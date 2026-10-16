@@ -214,6 +214,15 @@ def test_checkpoint_export(test_param: str, test_logger,
         if config.model_name.startswith("Cosmos3-Edge-reasoning"):
             export_cmd += ["--task", "reasoning"]
 
+        # Qwen-Drive planning-expert weight variant: the default export
+        # loads planner-sft; the planning-rl test token selects the RL
+        # checkpoint instead.
+        if config.model_type == ModelType.VLA and config.planner_weights == "rl":
+            export_cmd += [
+                "--plannerDir",
+                os.path.join(torch_dir, "planner-rl")
+            ]
+
         extw_kinds = _extw_cli_kinds(config.externalize_weights)
         if extw_kinds:
             export_cmd += ["--externalize-weights", *extw_kinds]

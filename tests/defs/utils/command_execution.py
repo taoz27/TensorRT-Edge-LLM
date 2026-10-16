@@ -45,6 +45,7 @@ from .command_generation import (generate_build_commands,
                                  generate_vlmevalkit_commands)
 
 _ALPAMAYO_DATASET_PLACEHOLDER = "$ALPAMAYO_DATASET_DIR"
+_QWEN_DRIVE_DATASET_PLACEHOLDER = "$QWEN_DRIVE_DATASET_DIR"
 
 _SPEC_DECODE_COMMON_PERF_COLUMNS = frozenset({
     'spec_decode_avg_accept_length',
@@ -806,6 +807,12 @@ def execute_e2e_bench_test(
         if not result['success']:
             result['test_type'] = TaskType.E2E_BENCH.value
             return result
+        result = _substitute_placeholder_in_test_case(
+            config, _QWEN_DRIVE_DATASET_PLACEHOLDER,
+            config.get_qwen_drive_dataset_dir(), logger)
+        if not result['success']:
+            result['test_type'] = TaskType.E2E_BENCH.value
+            return result
 
     # Generate all e2e benchmark commands
     commands = generate_e2e_bench_commands(config, executable_files)
@@ -899,6 +906,12 @@ def execute_inference_test(
         if not result['success']:
             result['test_type'] = TaskType.INFERENCE.value
             return result
+        result = _substitute_placeholder_in_test_case(
+            config, _QWEN_DRIVE_DATASET_PLACEHOLDER,
+            config.get_qwen_drive_dataset_dir(), logger)
+        if not result['success']:
+            result['test_type'] = TaskType.INFERENCE.value
+            return result
 
     # Generate all inference commands
     commands = generate_inference_commands(config, executable_files)
@@ -922,7 +935,6 @@ def execute_inference_test(
                 'output': '\n'.join(all_outputs),
                 'test_type': TaskType.INFERENCE.value
             }
-
 
     # Calculate metrics based on dataset type
     final_result = {

@@ -64,6 +64,11 @@ def check_accuracy_with_dataset(output_json_file,
     # Datasets that use minADE for VLA trajectory prediction.
     MINADE_DATASETS = ["alpamayo_action_644", "alpamayo_action_chat"]
 
+    # Datasets scored by the Qwen-Drive trajectory parity comparator. The
+    # golden trajectories (official generate_trajectory output for the same
+    # planner noise) sit next to input.json as trajectories.npy.
+    QWEN_DRIVE_DATASETS = ["qwen_drive_planning_direct"]
+
     # Other datasets to be handled later (TTS output is audio, not text — skip accuracy).
     OTHER_DATASETS = [
         "mtbench", "coco", "aime", "humaneval", "math500", "tts_basic",
@@ -347,6 +352,58 @@ def check_accuracy_with_dataset(output_json_file,
                 ])
         except Exception as e:
             raise RuntimeError(f"Failed to run minADE script: {str(e)}")
+
+    elif test_case_name in QWEN_DRIVE_DATASETS:
+        # trajectories.npy sits next to input.json in the dataset folder.
+        qdrive_script = ('examples/accuracy/scripts/'
+                         'compare_qwen_drive_trajectories.py')
+        input_dir = os.path.dirname(os.path.abspath(reference_json_file))
+        golden_npy = os.path.join(input_dir, 'trajectories.npy')
+        try:
+            cmd = [
+                'python3',
+                qdrive_script,
+                '--reference',
+                golden_npy,
+                '--actual',
+                output_json_file,
+            ]
+            if logger:
+                logger.info("Running Qwen-Drive comparator: %s", ' '.join(cmd))
+            run_result = run_command(cmd,
+                                     remote_config=None,
+                                     timeout=600,
+                                     logger=logger)
+            if not run_result['success']:
+                raise RuntimeError(
+                    f"Qwen-Drive comparator failed: {run_result.get('error')}")
+
+            stdout = run_result.get('output', '')
+            max_xy = None
+            max_heading = None
+            for line in stdout.splitlines():
+                if line.startswith("QDRIVE_MAXABS_XY="):
+                    max_xy = float(line.split("=", 1)[1])
+                elif line.startswith("QDRIVE_MAXABS_HEADING="):
+                    max_heading = float(line.split("=", 1)[1])
+            if max_xy is None or math.isnan(max_xy):
+                raise RuntimeError("Qwen-Drive comparator produced no usable "
+                                   "QDRIVE_MAXABS_XY value")
+
+            result['metric_type'] = 'qdrive_trajectory_parity'
+            result['qdrive_maxabs_xy'] = max_xy
+            result['qdrive_maxabs_heading'] = max_heading
+
+            if "FAIL" in stdout:
+                result['threshold_failure'] = "\n".join([
+                    f"Qwen-Drive trajectory parity failed for {test_case_name}",
+                    f"max abs xy: {max_xy:.5f} m",
+                    f"max abs heading: {max_heading:.5f} rad"
+                    if max_heading is not None else "max abs heading: n/a",
+                ])
+        except Exception as e:
+            raise RuntimeError(
+                f"Failed to run Qwen-Drive comparator: {str(e)}")
 
     elif test_case_name in OTHER_DATASETS:
         # Skip validation for these datasets

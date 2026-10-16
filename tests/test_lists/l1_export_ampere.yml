@@ -91,3 +91,7 @@ tests:
 
   # Qwen3-VL-8B-Instruct
   - tests/defs/test_checkpoint_export.py::test_checkpoint_export[Qwen3-VL-8B-Instruct-fp16]
+
+  # Qwen-Drive-1.0-4B VLA exports - fp16 (planner-sft default + planner-rl variant)
+  - tests/defs/test_checkpoint_export.py::test_checkpoint_export[Qwen-Drive-1.0-4B-fp16]
+  - tests/defs/test_checkpoint_export.py::test_checkpoint_export[Qwen-Drive-1.0-4B-fp16-planning-rl]

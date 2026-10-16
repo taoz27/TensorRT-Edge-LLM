@@ -142,3 +142,12 @@ tests:
   - tests/defs/test_vlm_pipeline.py::TestVLMPipeline::test_e2e_bench[Qwen3.5-9B-int4_awq-mxsl8192-mtp-mxbs2-mxil7168-mnit128-mxit6400-mxpiit1280-mmmu-bs1]
   - tests/defs/test_vlm_pipeline.py::TestVLMPipeline::test_e2e_bench[Qwen3.5-9B-int4_awq-mxsl8192-mtp-mxbs2-mxil7168-mnit128-mxit6400-mxpiit1280-coco-bs1]
   - tests/defs/test_vlm_pipeline.py::TestVLMPipeline::test_e2e_bench[Qwen3.5-9B-int4_awq-mxsl8192-mtp-mxbs2-mxil7168-mnit128-mxit6400-mxpiit1280-coco-bs2]
+
+  # Qwen-Drive-1.0-4B VLA (planning expert) - fp16, planner-sft + planner-rl.
+  # Values mirror the validated Phase B engines: LLM maxBatchSize=1 /
+  # maxInputLen=4096 / maxKVCacheCapacity=8192 (mxsl kept equal to mxkvc),
+  # visual minImageTokens=4 / maxImageTokens=3072 / per-image 512.
+  - tests/defs/test_vla_pipeline.py::TestVLAPipeline::test_engine_build[Qwen-Drive-1.0-4B-fp16-mxsl8192-mxbs1-mxil4096-mxkvc8192-mnit4-mxit3072-mxpiit512-planning]
+  - tests/defs/test_vla_pipeline.py::TestVLAPipeline::test_e2e_bench[Qwen-Drive-1.0-4B-fp16-mxsl8192-mxbs1-mxil4096-mxkvc8192-mnit4-mxit3072-mxpiit512-planning-qwen_drive_planning_direct]
+  - tests/defs/test_vla_pipeline.py::TestVLAPipeline::test_engine_build[Qwen-Drive-1.0-4B-fp16-mxsl8192-mxbs1-mxil4096-mxkvc8192-mnit4-mxit3072-mxpiit512-planning-rl]
+  - tests/defs/test_vla_pipeline.py::TestVLAPipeline::test_e2e_bench[Qwen-Drive-1.0-4B-fp16-mxsl8192-mxbs1-mxil4096-mxkvc8192-mnit4-mxit3072-mxpiit512-planning-rl-qwen_drive_planning_direct]
