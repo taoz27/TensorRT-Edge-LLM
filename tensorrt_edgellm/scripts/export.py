@@ -166,6 +166,7 @@ _CODE2WAV_MODEL_TYPES = frozenset([
 
 _ACTION_MODEL_TYPES = frozenset([
     "alpamayo_r1",
+    "qwen_drive",
 ])
 # Which LLM-family components each model ships.  Default (unlisted model types)
 # is ``{"thinker"}``.  Add a new Talker/CP-bearing model by listing it here; no
@@ -2315,8 +2316,8 @@ def _export_qwen_drive_visual(model_dir: str, visual_out_dir: str,
 
     # Remap ``vlm.model.visual.*`` → ``model.visual.*`` (Alpamayo-style).
     vis_weights = {
-        (k.replace("vlm.model.visual.", "model.visual.", 1)
-         if k.startswith("vlm.model.visual.") else k): v
+        (k.replace("vlm.model.visual.", "model.visual.", 1) if k.startswith("vlm.model.visual.") else k):
+        v
         for k, v in weights.items()
     }
 
@@ -3875,10 +3876,18 @@ def _build_action_config(root_cfg: dict, weights: dict):
     )
 
 
-def _export_action(model_dir: str, action_out_dir: str, weights: dict,
-                   config: dict, max_kv_cache_capacity: int,
-                   dtype: "torch.dtype") -> None:
-    """Export Alpamayo action expert to ONNX."""
+def _export_action(model_dir: str,
+                   action_out_dir: str,
+                   weights: dict,
+                   config: dict,
+                   max_kv_cache_capacity: int,
+                   dtype: "torch.dtype",
+                   planner_dir: str = "") -> None:
+    """Export the action expert to ONNX (Alpamayo or Qwen-Drive planner)."""
+    if config.get("model_type") == "qwen_drive":
+        _export_qwen_drive_action(model_dir, planner_dir, action_out_dir,
+                                  config, max_kv_cache_capacity, dtype)
+        return
     os.makedirs(action_out_dir, exist_ok=True)
     output_path = os.path.join(action_out_dir, "model.onnx")
 
@@ -3900,6 +3909,104 @@ def _export_action(model_dir: str, action_out_dir: str, weights: dict,
             dtype=dtype,
         )
         write_action_config(action_cfg, max_kv_cache_capacity, action_out_dir)
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.exception("[Action] ONNX export failed")
+        raise SystemExit(1) from exc
+    logger.info("[Action] Done: %s", output_path)
+
+
+def _build_qwen_drive_planner_config(root_cfg: dict):
+    """Build a PlannerConfig from the Qwen-Drive root config.json.
+
+    Expert fields come from the embedded ``expert_config`` (identical to
+    planner-sft/config.json); trajectory geometry and sampler fields come from
+    the root QwenDriveConfig section.
+    """
+    from .. import config as config_module
+
+    expert = root_cfg.get("expert_config")
+    if not isinstance(expert, dict):
+        logger.error("Qwen-Drive root config has no expert_config section")
+        sys.exit(1)
+
+    head_dim = int(expert["head_dim"])
+    partial_rotary_factor = float(expert["partial_rotary_factor"])
+    text_cfg = root_cfg.get("vlm_config", {}).get("text_config", {})
+    layer_types = text_cfg.get("layer_types") or []
+    full_attention_layers = [
+        i for i, kind in enumerate(layer_types) if kind == "full_attention"
+    ]
+    return config_module.PlannerConfig(
+        hidden_size=int(expert["hidden_size"]),
+        num_hidden_layers=int(expert["num_hidden_layers"]),
+        num_attention_heads=int(expert["num_attention_heads"]),
+        num_key_value_heads=int(expert["num_key_value_heads"]),
+        head_dim=head_dim,
+        intermediate_size=int(expert["intermediate_size"]),
+        rms_norm_eps=float(expert["rms_norm_eps"]),
+        rope_theta=float(expert["rope_theta"]),
+        mrope_section=[int(s) for s in expert["mrope_section"]],
+        partial_rotary_factor=partial_rotary_factor,
+        rotary_dim=int(round(head_dim * partial_rotary_factor)),
+        layers_per_kv=int(expert["layers_per_kv"]),
+        full_attention_layers=full_attention_layers,
+        fourier_num_features=int(expert["fourier_num_features"]),
+        fourier_max_frequency=float(expert["fourier_max_frequency"]),
+        time_embed_dim=int(expert["time_embed_dim"]),
+        time_embed_scale=float(expert["time_embed_scale"]),
+        ego_status_dim=int(expert["ego_status_dim"]),
+        nav_command_classes=int(expert["nav_command_classes"]),
+        history_dynamics_dim=int(expert["history_dynamics_dim"]),
+        n_waypoints=int(root_cfg.get("num_future_points", 50)),
+        action_dim=int(root_cfg.get("trajectory_point_dim", 3)),
+        num_history_points=int(root_cfg.get("num_history_points", 16)),
+        num_denoise_steps=int(root_cfg.get("num_inference_steps", 10)),
+        min_one_minus_t=float(root_cfg.get("min_one_minus_t", 0.1)),
+        noise_init_std=float(root_cfg.get("noise_init_std", 1.0)),
+        trajectory_scale=[
+            float(s)
+            for s in root_cfg.get("trajectory_scale", [165.0, 25.0, 1.5703125])
+        ],
+    )
+
+
+def _export_qwen_drive_action(model_dir: str, planner_dir: str,
+                              action_out_dir: str, config: dict,
+                              max_kv_cache_capacity: int,
+                              dtype: "torch.dtype") -> None:
+    """Export the Qwen-Drive planning expert (one denoising step) to ONNX.
+
+    Planner weights live in their own sub-directory (planner-sft by default,
+    planner-rl via --plannerDir) and are loaded independently of the root
+    safetensors, which do not contain ``planning_expert.*`` keys.
+    """
+    os.makedirs(action_out_dir, exist_ok=True)
+    output_path = os.path.join(action_out_dir, "model.onnx")
+
+    if not planner_dir:
+        planner_dir = os.path.join(model_dir, "planner-sft")
+    logger.info("[Action] Loading planner weights from %s", planner_dir)
+    weights = _load_all_weights(planner_dir)
+
+    planner_cfg = _build_qwen_drive_planner_config(config)
+    logger.info("[Action] Planner: %d layers, %d kv sources, hidden=%d",
+                planner_cfg.num_hidden_layers,
+                planner_cfg.num_hidden_layers // planner_cfg.layers_per_kv,
+                planner_cfg.hidden_size)
+
+    logger.info("[Action] Exporting to %s", output_path)
+    try:
+        from ..onnx.export_encoder import (export_qwen_drive_planner_onnx,
+                                           write_planner_action_config)
+        export_qwen_drive_planner_onnx(
+            output_path=output_path,
+            weights=weights,
+            config=planner_cfg,
+            max_kv_cache_capacity=max_kv_cache_capacity,
+            dtype=dtype,
+        )
+        write_planner_action_config(planner_cfg, max_kv_cache_capacity,
+                                    action_out_dir)
     except (OSError, ValueError, RuntimeError) as exc:
         logger.exception("[Action] ONNX export failed")
         raise SystemExit(1) from exc
@@ -4364,7 +4471,16 @@ def main() -> None:
     p.add_argument(
         "--skip-action",
         action="store_true",
-        help="Skip action expert export (Alpamayo).",
+        help="Skip action expert export (Alpamayo / Qwen-Drive planner).",
+    )
+    p.add_argument(
+        "--plannerDir",
+        "--planner-dir",
+        dest="planner_dir",
+        default="",
+        help=(
+            "Path to the Qwen-Drive planner checkpoint directory "
+            "(planner-sft or planner-rl). Default: <model_dir>/planner-sft."),
     )
     p.add_argument(
         "--tp-size",
@@ -4993,7 +5109,8 @@ def main() -> None:
              _get_weights(),
              config,
              max_kv_cache_capacity=args.max_kv_cache_capacity,
-             dtype=dtype))
+             dtype=dtype,
+             planner_dir=args.planner_dir))
     ]
 
     logger.info("=" * 60)

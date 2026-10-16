@@ -357,6 +357,72 @@ def _get_has_value_norm(llm_dict: Dict[str, Any], model_type: str) -> bool:
 
 
 @dataclass
+class PlannerConfig:
+    """Planning expert hyper-parameters for Qwen-Drive models.
+
+    Used only for the planner (action) ONNX export and its sidecar
+    config.json. Field values mirror the official ``PlanningExpertConfig``
+    plus the trajectory-geometry and sampler sections of ``QwenDriveConfig``.
+    """
+
+    model_type: str = "qwen_drive_planning_expert"
+    # --- transformer core (planner-sft/config.json) ---
+    hidden_size: int = 1024
+    num_hidden_layers: int = 32
+    num_attention_heads: int = 16
+    num_key_value_heads: int = 4
+    head_dim: int = 256
+    intermediate_size: int = 3584
+    rms_norm_eps: float = 1e-5
+    # --- rotary ---
+    rope_theta: float = 1e7
+    mrope_section: List[int] = field(default_factory=lambda: [11, 11, 10])
+    partial_rotary_factor: float = 0.25
+    rotary_dim: int = 64
+    layers_per_kv: int = 4
+    # VLM text layers whose KV conditions the expert (layer_types == "full_attention").
+    # Scene KV slot j gathers from full_attention_layers[j]; the per-group position of
+    # the full-attention layer is a checkpoint property, not derivable from layers_per_kv.
+    full_attention_layers: List[int] = field(default_factory=list)
+    # --- input encoders ---
+    fourier_num_features: int = 16
+    fourier_max_frequency: float = 16.0
+    time_embed_dim: int = 128
+    time_embed_scale: float = 1000.0
+    ego_status_dim: int = 8
+    nav_command_classes: int = 3
+    history_dynamics_dim: int = 2
+    # --- trajectory geometry + sampler (QwenDriveConfig) ---
+    n_waypoints: int = 50
+    action_dim: int = 3
+    num_history_points: int = 16
+    num_denoise_steps: int = 10
+    min_one_minus_t: float = 0.1
+    noise_init_std: float = 1.0
+    trajectory_scale: List[float] = field(
+        default_factory=lambda: [165.0, 25.0, 1.5703125])
+
+    def __post_init__(self) -> None:
+        if self.rotary_dim % 2:
+            raise ValueError(f"rotary_dim {self.rotary_dim} must be even")
+        if sum(self.mrope_section) != self.rotary_dim // 2:
+            raise ValueError(
+                f"mrope_section {self.mrope_section} must sum to "
+                f"rotary_dim // 2 = {self.rotary_dim // 2} frequency pairs")
+        if self.num_hidden_layers % self.layers_per_kv:
+            raise ValueError(
+                f"num_hidden_layers {self.num_hidden_layers} must be divisible by "
+                f"layers_per_kv {self.layers_per_kv}")
+        num_kv_sources = self.num_hidden_layers // self.layers_per_kv
+        if self.full_attention_layers and len(
+                self.full_attention_layers) != num_kv_sources:
+            raise ValueError(
+                f"full_attention_layers {self.full_attention_layers} must contain exactly "
+                f"num_hidden_layers // layers_per_kv = {num_kv_sources} entries"
+            )
+
+
+@dataclass
 class Mapping:
     """Tensor-parallel placement for one exported or loaded rank.
 

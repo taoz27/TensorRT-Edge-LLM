@@ -49,6 +49,9 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
+import numpy as np
+import onnx
+import onnx_graphsurgeon as gs
 import torch
 import torch.nn as nn
 
@@ -67,6 +70,7 @@ __all__ = [
     "export_visual_onnx",
     "export_audio_onnx",
     "export_action_onnx",
+    "export_qwen_drive_planner_onnx",
 ]
 
 # ---------------------------------------------------------------------------
@@ -558,6 +562,7 @@ def write_action_config(config: "ActionConfig", max_kv_cache_capacity: int,
         "type": "mrope",
     }
     cfg_out = {
+        "model_type": "alpamayo_r1",
         "rope_theta": config.rope_theta,
         "rope_scaling": rope_scaling,
         "num_hidden_layers": config.num_hidden_layers,
@@ -578,3 +583,317 @@ def write_action_config(config: "ActionConfig", max_kv_cache_capacity: int,
     with open(path, "w") as f:
         json.dump(cfg_out, f, indent=2)
     logger.info("Wrote action config.json: %s", path)
+
+
+# ---------------------------------------------------------------------------
+# Planning expert export (Qwen-Drive)
+# ---------------------------------------------------------------------------
+
+
+def _gs_add_node(graph):
+
+    def add(op, name, inputs=(), outputs=(), attrs=None):
+        node = gs.Node(op,
+                       name,
+                       inputs=list(inputs),
+                       outputs=list(outputs),
+                       attrs=attrs or {})
+        graph.nodes.append(node)
+        return node
+
+    return add
+
+
+def _gs_onnx_dtype(dtype):
+    """Normalize a graphsurgeon tensor dtype to the onnx.TensorProto enum.
+
+    gs stores numpy-convertible dtypes as ``np.dtype`` but keeps bfloat16 as
+    the raw TensorProto enum (numpy has no bf16), so neither a plain enum
+    comparison nor a numpy comparison covers both forms.
+    """
+    if dtype is None:
+        return None
+    if isinstance(dtype, int):
+        return dtype
+    if isinstance(dtype, str):
+        return {
+            "float": onnx.TensorProto.FLOAT,
+            "float32": onnx.TensorProto.FLOAT,
+            "float16": onnx.TensorProto.FLOAT16
+        }.get(dtype, getattr(onnx.TensorProto, dtype.upper(), None))
+    return {
+        np.dtype(np.float32): onnx.TensorProto.FLOAT,
+        np.dtype(np.float16): onnx.TensorProto.FLOAT16,
+        np.dtype(np.float64): onnx.TensorProto.DOUBLE,
+        np.dtype(np.int32): onnx.TensorProto.INT32,
+        np.dtype(np.int64): onnx.TensorProto.INT64
+    }[np.dtype(dtype)]
+
+
+def _decompose_rotary_embedding(graph, node):
+    """trt::RotaryEmbedding(x, cos, sin, pos_ids) -> gather + half-split."""
+    add = _gs_add_node(graph)
+    x, cos, sin, pos_ids = node.inputs
+    out = node.outputs[0]
+
+    seq = iter(range(100))
+
+    def var():
+        return gs.Variable(f"{node.name}_v{next(seq)}")
+
+    def const(value, dtype=np.int64):
+        return gs.Constant(node.name + f"_c{next(seq)}",
+                           values=np.asarray(value, dtype=dtype))
+
+    cos_g = add("Gather", node.name + "_gather_cos", [cos, pos_ids], [var()],
+                {"axis": 0})
+    sin_g = add("Gather", node.name + "_gather_sin", [sin, pos_ids], [var()],
+                {"axis": 0})
+    cos_e = add("Unsqueeze", node.name + "_cos_b",
+                [cos_g.outputs[0], const([1])], [var()])
+    sin_e = add("Unsqueeze", node.name + "_sin_b",
+                [sin_g.outputs[0], const([1])], [var()])
+
+    rotary_dim = x.shape[-1]
+    assert isinstance(rotary_dim, int), "rotary channels must be static"
+    half = rotary_dim // 2
+    first = add("Slice", node.name + "_first",
+                [x, const([0]), const([half]),
+                 const([-1])], [var()])
+    second = add(
+        "Slice", node.name + "_second",
+        [x, const([half]), const([2 * half]),
+         const([-1])], [var()])
+
+    a = add("Mul", node.name + "_mc", [first.outputs[0], cos_e.outputs[0]],
+            [var()])
+    b = add("Mul", node.name + "_ms", [second.outputs[0], sin_e.outputs[0]],
+            [var()])
+    lo = add("Sub", node.name + "_lo", [a.outputs[0], b.outputs[0]], [var()])
+
+    d = add("Mul", node.name + "_sc", [second.outputs[0], cos_e.outputs[0]],
+            [var()])
+    e = add("Mul", node.name + "_ss", [first.outputs[0], sin_e.outputs[0]],
+            [var()])
+    hi = add("Add", node.name + "_hi", [d.outputs[0], e.outputs[0]], [var()])
+
+    add("Concat", node.name + "_out", [lo.outputs[0], hi.outputs[0]], [out],
+        {"axis": -1})
+
+
+def _decompose_joint_attention(graph, node):
+    """trt::Attention(q, k, v, mask) + attrs(is_causal, scale) -> GQA matmul path.
+
+    All matmul math runs in fp32: TRT strongly-typed MatMul/ElementWise demand
+    uniform input dtypes, and the deployed bf16 graph feeds attention bf16
+    q/mask with fp32 k/v (scene KV is promoted before the concat). Each input
+    is promoted to fp32 only when its own dtype differs, and the fp32 result
+    is cast back to the node's original output dtype. In an all-fp32 graph
+    this adds no casts at all.
+    """
+    add = _gs_add_node(graph)
+    q, k, v, mask = node.inputs
+    out = node.outputs[0]
+    scale = node.attrs.get("scale")
+    is_causal = node.attrs.get("is_causal")
+    assert is_causal == 0, "planner attention replacement expects non-causal mask"
+    assert scale is not None
+    seq = iter(range(100))
+
+    def var():
+        return gs.Variable(f"{node.name}_v{next(seq)}")
+
+    def const(value, dtype=np.int64):
+        return gs.Constant(node.name + f"_c{next(seq)}",
+                           values=np.asarray(value, dtype=dtype))
+
+    out_enum = _gs_onnx_dtype(out.dtype if out.dtype is not None else q.dtype)
+
+    def as_f32(t, tag):
+        if _gs_onnx_dtype(t.dtype) == onnx.TensorProto.FLOAT:
+            return t
+        promoted = add("Cast", f"{node.name}_{tag}32", [t], [var()],
+                       {"to": onnx.TensorProto.FLOAT})
+        return promoted.outputs[0]
+
+    q32 = as_f32(q, "q")
+    mask32 = as_f32(mask, "mask")
+    k_in = as_f32(k, "k")
+    v_in = as_f32(v, "v")
+
+    assert isinstance(q.shape[1], int) and isinstance(k.shape[1], int), \
+        "attention head counts must be static"
+    heads_per_group = q.shape[1] // k.shape[1]
+    head_dim = q.shape[-1]
+    assert isinstance(head_dim, int), "attention head dim must be static"
+
+    # k/v (B, 4, S, D) -> (B, 16, S, D): unsqueeze head-group dim, tile, flatten
+    def expand_kv(t, tag):
+
+        def tvar():
+            return gs.Variable(f"{node.name}_{tag}_v{next(seq)}")
+
+        unsq = add("Unsqueeze", f"{node.name}_{tag}_unsq", [t, const([2])],
+                   [tvar()])
+        tile = add("Tile", f"{node.name}_{tag}_tile",
+                   [unsq.outputs[0],
+                    const([1, 1, heads_per_group, 1, 1])], [tvar()])
+        shape = add("Shape", f"{node.name}_{tag}_shape", [t], [tvar()])
+        b = add("Gather", f"{node.name}_{tag}_b",
+                [shape.outputs[0], const([0])], [tvar()], {"axis": 0})
+        s = add("Gather", f"{node.name}_{tag}_s",
+                [shape.outputs[0], const([2])], [tvar()], {"axis": 0})
+        target = add(
+            "Concat", f"{node.name}_{tag}_target",
+            [b.outputs[0],
+             const([-1]), s.outputs[0],
+             const([head_dim])], [tvar()], {"axis": 0})
+        return add("Reshape", f"{node.name}_{tag}_rs",
+                   [tile.outputs[0], target.outputs[0]], [tvar()])
+
+    k16 = expand_kv(k_in, "k")
+    v16 = expand_kv(v_in, "v")
+
+    k_t = add("Transpose", f"{node.name}_kt", [k16.outputs[0]], [var()],
+              {"perm": [0, 1, 3, 2]})
+    scores = add("MatMul", f"{node.name}_scores", [q32, k_t.outputs[0]],
+                 [var()])
+    scaled = add(
+        "Mul", f"{node.name}_scale",
+        [scores.outputs[0], const([scale], np.float32)], [var()])
+    masked = add("Add", f"{node.name}_mask", [scaled.outputs[0], mask32],
+                 [var()])
+    probs = add("Softmax", f"{node.name}_softmax", [masked.outputs[0]],
+                [var()], {"axis": -1})
+    if out_enum is not None and out_enum != onnx.TensorProto.FLOAT:
+        result = add("MatMul", f"{node.name}_out",
+                     [probs.outputs[0], v16.outputs[0]], [var()])
+        add("Cast", f"{node.name}_outcast", [result.outputs[0]], [out],
+            {"to": out_enum})
+    else:
+        # gs Tensor.inputs is the consumer list, so the producer link requires
+        # binding ``out`` as the node output, not aliasing via tensor.inputs.
+        add("MatMul", f"{node.name}_out", [probs.outputs[0], v16.outputs[0]],
+            [out])
+
+
+def _decompose_qwen_drive_trt_native_ops(model_path: str,
+                                         num_hidden_layers: int) -> None:
+    """Rewrite the planner's trt-domain ops into core ONNX ops, in place.
+
+    TRT 10.x cannot build the graph as exported: the parser has no importer
+    for ``trt::RotaryEmbedding`` (it falls back to plugin lookup and fails)
+    and the native ``trt::Attention`` importer asserts once a graph holds
+    more than one attention node. The planner emits 2*L RotaryEmbedding plus
+    L Attention nodes, so both are decomposed with core ops. The bf16 graph
+    promotes attention math to fp32 because strongly-typed TRT requires
+    uniform MatMul/ElementWise input types.
+    """
+    model = onnx.load(model_path, load_external_data=False)
+    graph = gs.import_onnx(model)
+    graph.cleanup().toposort()
+
+    n_rope = n_attn = 0
+    for node in list(graph.nodes):
+        if node.domain == "trt" and node.op == "RotaryEmbedding":
+            _decompose_rotary_embedding(graph, node)
+            n_rope += 1
+        elif node.domain == "trt" and node.op == "Attention":
+            _decompose_joint_attention(graph, node)
+            n_attn += 1
+        else:
+            continue
+        # gs keeps producer/consumer bookkeeping on the tensors themselves
+        # (SynchronizedList); cleanup() walks those lists, so a node dropped
+        # from graph.nodes without detaching aborts with "node not in the
+        # graph".
+        node.inputs.clear()
+        node.outputs.clear()
+        graph.nodes.remove(node)
+
+    assert n_rope == 2 * num_hidden_layers and n_attn == num_hidden_layers, \
+        f"planner graph carried {n_rope} RotaryEmbedding + {n_attn} " \
+        f"Attention nodes, expected {2 * num_hidden_layers} + {num_hidden_layers}"
+
+    onnx.save(gs.export_onnx(graph), model_path)
+    logger.info("Decomposed %d RotaryEmbedding + %d Attention nodes: %s",
+                n_rope, n_attn, model_path)
+
+
+def export_qwen_drive_planner_onnx(
+    output_path: str,
+    weights: dict,
+    config: "PlannerConfig",
+    max_kv_cache_capacity: int,
+    dtype: torch.dtype = torch.float16,
+) -> None:
+    """Export Qwen-Drive planning expert (one denoising step) to ONNX.
+
+    Args:
+        output_path: Destination ``.onnx`` file path.
+        weights:     Flat ``{key: tensor}`` dict from the planner safetensors
+                     (must include ``planning_expert.*`` keys).
+        config:      :class:`~config.PlannerConfig` with expert hyperparameters.
+        max_kv_cache_capacity: Fixed scene KV cache capacity (must match LLM engine).
+        dtype:       Weight dtype (default ``float16``).
+    """
+    device = "cpu"
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+    from ..models.qwen_drive.modeling_qwen_drive_planner import \
+        build_qwen_drive_planner
+    logger.info("Building Qwen-Drive planning expert ...")
+    model = build_qwen_drive_planner(config, weights, dtype)
+    model = model.to(device)
+    model.eval()
+
+    dynamo_inputs, onnx_input_names, output_names, dynamic_shapes = (
+        model.get_onnx_export_args(max_kv_cache_capacity, device))
+
+    _run_dynamo_export(model, dynamo_inputs, output_path, onnx_input_names,
+                       output_names, dynamic_shapes)
+    _decompose_qwen_drive_trt_native_ops(output_path, config.num_hidden_layers)
+
+
+def write_planner_action_config(config: "PlannerConfig",
+                                max_kv_cache_capacity: int,
+                                out_dir: str) -> None:
+    """Write the planner action config.json for the C++ runtime."""
+    import json
+    os.makedirs(out_dir, exist_ok=True)
+    rope_scaling = {
+        "mrope_section": config.mrope_section,
+        "mrope_interleaved": True,
+        "rope_type": "mrope",
+        "type": "mrope",
+    }
+    cfg_out = {
+        "model_type": config.model_type,
+        "rope_theta": config.rope_theta,
+        "rope_scaling": rope_scaling,
+        "rotary_dim": config.rotary_dim,
+        "num_hidden_layers": config.num_hidden_layers,
+        "num_attention_heads": config.num_attention_heads,
+        "num_key_value_heads": config.num_key_value_heads,
+        "head_dim": config.head_dim,
+        "hidden_size": config.hidden_size,
+        "layers_per_kv": config.layers_per_kv,
+        "full_attention_layers": config.full_attention_layers,
+        "n_waypoints": config.n_waypoints,
+        "action_dim": config.action_dim,
+        "num_history_points": config.num_history_points,
+        "num_denoise_steps": config.num_denoise_steps,
+        "min_one_minus_t": config.min_one_minus_t,
+        "noise_init_std": config.noise_init_std,
+        "trajectory_scale": config.trajectory_scale,
+        "nav_command_classes": config.nav_command_classes,
+        "ego_status_dim": config.ego_status_dim,
+        "history_dynamics_dim": config.history_dynamics_dim,
+        "builder_config": {
+            "max_kv_cache_capacity": max_kv_cache_capacity,
+        },
+    }
+    path = os.path.join(out_dir, "config.json")
+    with open(path, "w") as f:
+        json.dump(cfg_out, f, indent=2)
+    logger.info("Wrote planner action config.json: %s", path)
