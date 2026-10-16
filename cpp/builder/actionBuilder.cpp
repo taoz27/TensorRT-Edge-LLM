@@ -113,6 +113,15 @@ bool ActionBuilder::parseConfig()
     std::string modelVersion = mModelConfig.value(binding_names::kEdgellmVersion, "");
     version::checkVersion(modelVersion);
 
+    // Read action head type; legacy Alpamayo exports predate the model_type field
+    std::string const modelTypeStr = mModelConfig.value("model_type", "alpamayo_r1");
+    mActionModelType = action::stringToActionModelType(modelTypeStr);
+    if (mActionModelType == action::ActionModelType::UNKNOWN)
+    {
+        LOG_ERROR("Unknown action model_type '%s' in config.json", modelTypeStr.c_str());
+        return false;
+    }
+
     // Read model architecture parameters
     if (!mModelConfig.contains("num_hidden_layers"))
     {
@@ -135,12 +144,82 @@ bool ActionBuilder::parseConfig()
     }
     mHeadDim = mModelConfig["head_dim"].get<int32_t>();
 
-    if (!mModelConfig.contains("n_diffusion_tokens"))
+    if (mActionModelType == action::ActionModelType::QWEN_DRIVE)
     {
-        LOG_ERROR("n_diffusion_tokens not found in config.json");
-        return false;
+        if (!mModelConfig.contains("layers_per_kv"))
+        {
+            LOG_ERROR("layers_per_kv not found in config.json");
+            return false;
+        }
+        int32_t const layersPerKv = mModelConfig["layers_per_kv"].get<int32_t>();
+        if (layersPerKv <= 0 || mNumLayers % layersPerKv != 0)
+        {
+            LOG_ERROR("num_hidden_layers (%d) is not divisible by layers_per_kv (%d)", mNumLayers, layersPerKv);
+            return false;
+        }
+        mNumKVSources = mNumLayers / layersPerKv;
+
+        if (mModelConfig.contains("full_attention_layers"))
+        {
+            auto const& fullAttentionLayers = mModelConfig["full_attention_layers"];
+            if (!fullAttentionLayers.is_array() || static_cast<int32_t>(fullAttentionLayers.size()) != mNumKVSources)
+            {
+                LOG_ERROR("full_attention_layers must list exactly %d scene KV slots", mNumKVSources);
+                return false;
+            }
+        }
+
+        if (!mModelConfig.contains("n_waypoints"))
+        {
+            LOG_ERROR("n_waypoints not found in config.json");
+            return false;
+        }
+        mNumDiffusionTokens = mModelConfig["n_waypoints"].get<int32_t>();
+
+        if (!mModelConfig.contains("action_dim"))
+        {
+            LOG_ERROR("action_dim not found in config.json");
+            return false;
+        }
+        mActionDim = mModelConfig["action_dim"].get<int32_t>();
+
+        if (!mModelConfig.contains("num_history_points"))
+        {
+            LOG_ERROR("num_history_points not found in config.json");
+            return false;
+        }
+        mNumHistoryPoints = mModelConfig["num_history_points"].get<int32_t>();
+
+        if (!mModelConfig.contains("history_dynamics_dim"))
+        {
+            LOG_ERROR("history_dynamics_dim not found in config.json");
+            return false;
+        }
+        mHistoryDynamicsDim = mModelConfig["history_dynamics_dim"].get<int32_t>();
+
+        if (!mModelConfig.contains("ego_status_dim"))
+        {
+            LOG_ERROR("ego_status_dim not found in config.json");
+            return false;
+        }
+        mEgoStatusDim = mModelConfig["ego_status_dim"].get<int32_t>();
+
+        if (!mModelConfig.contains("rotary_dim"))
+        {
+            LOG_ERROR("rotary_dim not found in config.json");
+            return false;
+        }
+        mRotaryDim = mModelConfig["rotary_dim"].get<int32_t>();
     }
-    mNumDiffusionTokens = mModelConfig["n_diffusion_tokens"].get<int32_t>();
+    else
+    {
+        if (!mModelConfig.contains("n_diffusion_tokens"))
+        {
+            LOG_ERROR("n_diffusion_tokens not found in config.json");
+            return false;
+        }
+        mNumDiffusionTokens = mModelConfig["n_diffusion_tokens"].get<int32_t>();
+    }
 
     return true;
 }
@@ -148,6 +227,11 @@ bool ActionBuilder::parseConfig()
 bool ActionBuilder::setupActionOptimizationProfile(
     nvinfer1::IBuilder& builder, nvinfer1::IBuilderConfig& config, nvinfer1::INetworkDefinition const& network)
 {
+    if (mActionModelType == action::ActionModelType::QWEN_DRIVE)
+    {
+        return setupQwenDriveActionOptimizationProfile(builder, config, network);
+    }
+
     auto* profile = builder.createOptimizationProfile();
     bool result = true;
 
@@ -200,6 +284,106 @@ bool ActionBuilder::setupActionOptimizationProfile(
             profile, binding_names::formatKCacheName(i, true).c_str(), minCacheDims, optCacheDims, maxCacheDims);
         result &= setOptimizationProfile(
             profile, binding_names::formatVCacheName(i, true).c_str(), minCacheDims, optCacheDims, maxCacheDims);
+    }
+
+    if (!result)
+    {
+        LOG_ERROR("Failed to setup action optimization profile");
+        return false;
+    }
+
+    LOG_DEBUG("%s", printOptimizationProfile(profile, "action_profile", &network).c_str());
+    config.addOptimizationProfile(profile);
+
+    return true;
+}
+
+bool ActionBuilder::setupQwenDriveActionOptimizationProfile(
+    nvinfer1::IBuilder& builder, nvinfer1::IBuilderConfig& config, nvinfer1::INetworkDefinition const& network)
+{
+    auto* profile = builder.createOptimizationProfile();
+    bool result = true;
+
+    int32_t const maxBatch = mBuilderConfig.maxBatchSize;
+    int32_t const numWaypoints = mNumDiffusionTokens;
+
+    // Per-row [batch] inputs: time steps, scene lengths, nav command
+    nvinfer1::Dims const minRow = createDims({1});
+    nvinfer1::Dims const optRow = createDims({maxBatch});
+    nvinfer1::Dims const maxRow = createDims({maxBatch});
+    result &= setOptimizationProfile(profile, binding_names::kTimeStepsT0, minRow, optRow, maxRow);
+    result &= setOptimizationProfile(profile, binding_names::kTimeStepsT1, minRow, optRow, maxRow);
+    result &= setOptimizationProfile(profile, binding_names::kSceneLengths, minRow, optRow, maxRow);
+    result &= setOptimizationProfile(profile, binding_names::kSceneNavCommand, minRow, optRow, maxRow);
+
+    // noise_trajectory: [batch, num_waypoints, action_dim]
+    nvinfer1::Dims const minNoise = createDims({1, numWaypoints, mActionDim});
+    nvinfer1::Dims const optNoise = createDims({maxBatch, numWaypoints, mActionDim});
+    nvinfer1::Dims const maxNoise = optNoise;
+    result &= setOptimizationProfile(profile, binding_names::kNoiseTrajectory, minNoise, optNoise, maxNoise);
+
+    // rope_rotary_cos_sin: [batch, num_waypoints, rotary_dim]
+    nvinfer1::Dims const minRope = createDims({1, numWaypoints, mRotaryDim});
+    nvinfer1::Dims const optRope = createDims({maxBatch, numWaypoints, mRotaryDim});
+    nvinfer1::Dims const maxRope = optRope;
+    result &= setOptimizationProfile(profile, binding_names::kRopeCosSin, minRope, optRope, maxRope);
+
+    // attention_pos_id: [batch, num_waypoints]
+    nvinfer1::Dims const minPosId = createDims({1, numWaypoints});
+    nvinfer1::Dims const optPosId = createDims({maxBatch, numWaypoints});
+    nvinfer1::Dims const maxPosId = optPosId;
+    result &= setOptimizationProfile(profile, binding_names::kActionAttentionPosId, minPosId, optPosId, maxPosId);
+
+    // history: [batch, num_history_points, action_dim]
+    nvinfer1::Dims const minHistory = createDims({1, mNumHistoryPoints, mActionDim});
+    nvinfer1::Dims const optHistory = createDims({maxBatch, mNumHistoryPoints, mActionDim});
+    nvinfer1::Dims const maxHistory = optHistory;
+    result &= setOptimizationProfile(profile, binding_names::kSceneHistory, minHistory, optHistory, maxHistory);
+
+    // history_velocity / history_acceleration: [batch, num_history_points, history_dynamics_dim]
+    nvinfer1::Dims const minDyn = createDims({1, mNumHistoryPoints, mHistoryDynamicsDim});
+    nvinfer1::Dims const optDyn = createDims({maxBatch, mNumHistoryPoints, mHistoryDynamicsDim});
+    nvinfer1::Dims const maxDyn = optDyn;
+    result &= setOptimizationProfile(profile, binding_names::kSceneHistoryVelocity, minDyn, optDyn, maxDyn);
+    result &= setOptimizationProfile(profile, binding_names::kSceneHistoryAcceleration, minDyn, optDyn, maxDyn);
+
+    // ego_status: [batch, ego_status_dim]
+    nvinfer1::Dims const minEgo = createDims({1, mEgoStatusDim});
+    nvinfer1::Dims const optEgo = createDims({maxBatch, mEgoStatusDim});
+    nvinfer1::Dims const maxEgo = optEgo;
+    result &= setOptimizationProfile(profile, binding_names::kSceneEgoStatus, minEgo, optEgo, maxEgo);
+
+    // scene_k/v_cache_{slot}: [batch, num_kv_heads, max_capacity, head_dim], max capacity inferred
+    // from the static dims of scene_k_cache_0 in the parsed network.
+    int32_t maxKVCacheCapacity = 0;
+    std::string const sceneCache0Name = binding_names::formatSceneKCacheName(0);
+    for (int32_t i = 0; i < network.getNbInputs(); ++i)
+    {
+        auto* input = network.getInput(i);
+        if (input->getName() == sceneCache0Name)
+        {
+            maxKVCacheCapacity = input->getDimensions().d[2];
+        }
+    }
+    if (maxKVCacheCapacity == 0)
+    {
+        LOG_ERROR(
+            "Cannot infer maxKVCacheCapacity. Do you have proper scene_k_cache and scene_v_cache inputs in ONNX?");
+        return false;
+    }
+
+    mBuilderConfig.maxKVCacheCapacity = maxKVCacheCapacity;
+
+    nvinfer1::Dims const minCacheDims = createDims({1, mNumHeads, maxKVCacheCapacity, mHeadDim});
+    nvinfer1::Dims const optCacheDims = createDims({maxBatch, mNumHeads, maxKVCacheCapacity, mHeadDim});
+    nvinfer1::Dims const maxCacheDims = optCacheDims;
+
+    for (int32_t slot = 0; slot < mNumKVSources; ++slot)
+    {
+        result &= setOptimizationProfile(
+            profile, binding_names::formatSceneKCacheName(slot).c_str(), minCacheDims, optCacheDims, maxCacheDims);
+        result &= setOptimizationProfile(
+            profile, binding_names::formatSceneVCacheName(slot).c_str(), minCacheDims, optCacheDims, maxCacheDims);
     }
 
     if (!result)

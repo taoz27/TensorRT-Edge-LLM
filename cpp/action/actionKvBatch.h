@@ -46,7 +46,14 @@ class ActionKvBatchCollector
 public:
     ActionKvBatchCollector(int32_t maxBatch, int32_t maxPagesPerSeq, int32_t numPages);
 
+    //! Register one request batch. Each action slot contributes exactly one dense row.
     void beginRequest(std::vector<bool> const& actionSlots, std::vector<int64_t> const& mropeDeltas);
+
+    //! Register one request batch with per-request noise-sample counts. Each action slot's
+    //! page-table row and length are replicated sampleCounts[i] times in the materialized
+    //! dense batch (Qwen-Drive multi-sample planning); non-action slots must pass 1.
+    void beginRequest(std::vector<bool> const& actionSlots, std::vector<int64_t> const& mropeDeltas,
+        std::vector<int32_t> const& sampleCounts);
     void captureFinished(KVPageTable const& pageTable, Tensor const& deviceKvLengths,
         std::vector<int8_t> const& finished, std::vector<int32_t> const& originalIndices,
         std::vector<ResidentRef> const& residentRefs, cudaStream_t stream);
@@ -70,6 +77,7 @@ private:
     Tensor mHostLengths;
     Tensor mDeviceLengths;
     std::vector<bool> mActionSlots;
+    std::vector<int32_t> mSampleCounts;
     std::vector<int64_t> mRequestMropeDeltas;
     std::vector<uint8_t> mPending;
     std::vector<std::optional<SequenceSnapshot>> mByOriginalIndex;

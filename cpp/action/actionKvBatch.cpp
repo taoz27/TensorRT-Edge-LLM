@@ -41,13 +41,30 @@ ActionKvBatchCollector::ActionKvBatchCollector(int32_t maxBatch, int32_t maxPage
 
 void ActionKvBatchCollector::beginRequest(std::vector<bool> const& actionSlots, std::vector<int64_t> const& mropeDeltas)
 {
-    ELLM_CHECK(static_cast<int32_t>(actionSlots.size()) <= mMaxBatch,
-        "Action KV snapshot request exceeds configured batch capacity");
+    beginRequest(actionSlots, mropeDeltas, std::vector<int32_t>(actionSlots.size(), 1));
+}
+
+void ActionKvBatchCollector::beginRequest(std::vector<bool> const& actionSlots, std::vector<int64_t> const& mropeDeltas,
+    std::vector<int32_t> const& sampleCounts)
+{
     ELLM_CHECK(actionSlots.size() == mropeDeltas.size(),
         "Action KV snapshot mask and MRoPE deltas must describe the same request batch");
+    ELLM_CHECK(actionSlots.size() == sampleCounts.size(),
+        "Action KV snapshot mask and sample counts must describe the same request batch");
     ELLM_CHECK(std::any_of(actionSlots.begin(), actionSlots.end(), [](bool action) { return action; }),
         "Action KV snapshot request must contain at least one action slot");
+    int32_t denseRows = 0;
+    for (size_t i = 0; i < actionSlots.size(); ++i)
+    {
+        ELLM_CHECK(sampleCounts[i] >= 1, "Action KV sample counts must be at least one");
+        if (actionSlots[i])
+        {
+            denseRows += sampleCounts[i];
+        }
+    }
+    ELLM_CHECK(denseRows <= mMaxBatch, "Action KV snapshot request exceeds configured batch capacity");
     mActionSlots = actionSlots;
+    mSampleCounts = sampleCounts;
     mRequestMropeDeltas = mropeDeltas;
     mPending.assign(actionSlots.size(), 0U);
     mByOriginalIndex.assign(actionSlots.size(), std::nullopt);
@@ -138,15 +155,22 @@ ActionKvBatchView ActionKvBatchCollector::materialize(cudaStream_t stream)
     ELLM_CHECK(std::none_of(mPending.begin(), mPending.end(), [](uint8_t pending) { return pending != 0U; }),
         "Action KV snapshot has an unfinished length transfer");
 
-    int32_t const actionCount = static_cast<int32_t>(std::count(mActionSlots.begin(), mActionSlots.end(), true));
-    check::check(mHostLengths.reshape({actionCount}) && mDeviceLengths.reshape({actionCount}),
+    int32_t denseRows = 0;
+    for (size_t original = 0; original < mActionSlots.size(); ++original)
+    {
+        if (mActionSlots[original])
+        {
+            denseRows += mSampleCounts[original];
+        }
+    }
+    check::check(mHostLengths.reshape({denseRows}) && mDeviceLengths.reshape({denseRows}),
         "Action KV dense length tensor reshape failed");
     mOriginalRequestIndices.clear();
     mDenseMropeDeltas.clear();
-    mOriginalRequestIndices.reserve(static_cast<size_t>(actionCount));
-    mDenseMropeDeltas.reserve(static_cast<size_t>(actionCount));
+    mOriginalRequestIndices.reserve(static_cast<size_t>(denseRows));
+    mDenseMropeDeltas.reserve(static_cast<size_t>(denseRows));
     std::vector<KVPageTableRowUpdate> pageUpdates;
-    pageUpdates.reserve(static_cast<size_t>(actionCount));
+    pageUpdates.reserve(static_cast<size_t>(denseRows));
     int32_t* const denseLengths = mHostLengths.dataPointer<int32_t>();
     for (size_t original = 0; original < mActionSlots.size(); ++original)
     {
@@ -158,21 +182,24 @@ ActionKvBatchView ActionKvBatchCollector::materialize(cudaStream_t stream)
         ELLM_CHECK(mByOriginalIndex[original].has_value(),
             "Every Action request must produce exactly one terminal KV snapshot");
         SequenceSnapshot const& snapshot = *mByOriginalIndex[original];
-        int32_t const denseIndex = static_cast<int32_t>(mOriginalRequestIndices.size());
-        denseLengths[denseIndex] = snapshot.finalKvLength;
-        pageUpdates.push_back({denseIndex, snapshot.pageIds.data(), static_cast<int32_t>(snapshot.pageIds.size())});
-        mOriginalRequestIndices.push_back(static_cast<int32_t>(original));
-        mDenseMropeDeltas.push_back(mRequestMropeDeltas[original]);
+        for (int32_t sample = 0; sample < mSampleCounts[original]; ++sample)
+        {
+            int32_t const denseIndex = static_cast<int32_t>(mOriginalRequestIndices.size());
+            denseLengths[denseIndex] = snapshot.finalKvLength;
+            pageUpdates.push_back({denseIndex, snapshot.pageIds.data(), static_cast<int32_t>(snapshot.pageIds.size())});
+            mOriginalRequestIndices.push_back(static_cast<int32_t>(original));
+            mDenseMropeDeltas.push_back(mRequestMropeDeltas[original]);
+        }
     }
-    ELLM_CHECK(static_cast<int32_t>(mOriginalRequestIndices.size()) == actionCount,
+    ELLM_CHECK(static_cast<int32_t>(mOriginalRequestIndices.size()) == denseRows,
         "Action KV snapshot count does not match the requested Action batch size");
 
     mPageTable.setRows(pageUpdates);
     mPageTable.upload(stream);
     CUDA_CHECK(cudaMemcpyAsync(mDeviceLengths.rawPointer(), mHostLengths.rawPointer(),
-        static_cast<size_t>(actionCount) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        static_cast<size_t>(denseRows) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     mMaterialized = true;
-    return ActionKvBatchView{mPageTable, mDeviceLengths, mHostLengths, mDenseMropeDeltas, actionCount};
+    return ActionKvBatchView{mPageTable, mDeviceLengths, mHostLengths, mDenseMropeDeltas, denseRows};
 }
 
 std::vector<int32_t> const& ActionKvBatchCollector::originalRequestIndices() const noexcept

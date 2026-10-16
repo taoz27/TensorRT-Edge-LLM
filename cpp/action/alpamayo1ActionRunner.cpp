@@ -440,6 +440,16 @@ bool Alpamayo1ActionRunner::parseModelConfig(std::string const& configPath)
         return false;
     }
 
+    // Legacy Alpamayo exports predate model_type in the action config; treat a
+    // missing entry as alpamayo_r1.
+    auto const modelTypeStr = jsonConfig.value("model_type", std::string{"alpamayo_r1"});
+    mModelType = action::stringToActionModelType(modelTypeStr);
+    if (mModelType != action::ActionModelType::ALPAMAYO1)
+    {
+        LOG_ERROR("Alpamayo1ActionRunner cannot load action model_type '%s'", modelTypeStr.c_str());
+        return false;
+    }
+
     auto const& ropeParams = jsonConfig.contains("rope_scaling") ? jsonConfig["rope_scaling"] : jsonConfig;
     if (ropeParams.contains("mrope_section"))
     {

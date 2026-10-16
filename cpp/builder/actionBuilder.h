@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "action/actionModelTypes.h"
 #include <NvInfer.h>
 #include <filesystem>
 #include <nlohmann/json.hpp>
@@ -112,10 +113,17 @@ private:
     ActionBuilderConfig mBuilderConfig; //!< Build configuration
 
     // Model architecture parameters (read from config.json)
-    int32_t mNumLayers{0};          //!< Number of transformer layers
-    int32_t mNumHeads{0};           //!< Number of key-value heads
-    int32_t mHeadDim{0};            //!< Head dimension
+    action::ActionModelType mActionModelType{action::ActionModelType::ALPAMAYO1}; //!< Action head type
+    int32_t mNumLayers{0};                                                        //!< Number of transformer layers
+    int32_t mNumHeads{0};                                                         //!< Number of key-value heads
+    int32_t mHeadDim{0};                                                          //!< Head dimension
     int32_t mNumDiffusionTokens{0}; //!< Number of diffusion tokens (waypoints)
+    int32_t mNumKVSources{0};       //!< Qwen-Drive: scene KV slots (full-attention layer groups)
+    int32_t mActionDim{0};          //!< Qwen-Drive: per-waypoint action dimension
+    int32_t mNumHistoryPoints{0};   //!< Qwen-Drive: ego history length
+    int32_t mHistoryDynamicsDim{0}; //!< Qwen-Drive: history velocity/acceleration dimension
+    int32_t mEgoStatusDim{0};       //!< Qwen-Drive: ego status block dimension
+    int32_t mRotaryDim{0};          //!< Qwen-Drive: MRoPE rotary dimension
 
     //! Parse the model configuration from config.json
     //! @return true if parsing was successful, false otherwise
@@ -128,6 +136,16 @@ private:
     //! @param network TensorRT network definition (must not be null)
     //! @return true if setup was successful, false otherwise
     bool setupActionOptimizationProfile(
+        nvinfer1::IBuilder& builder, nvinfer1::IBuilderConfig& config, nvinfer1::INetworkDefinition const& network);
+
+    //! Set up optimization profile for the Qwen-Drive planning expert.
+    //! Binds scene_lengths / history / ego_status / nav_command / time steps and the
+    //! per-slot scene KV caches; maxKVCacheCapacity is inferred from scene_k_cache_0.
+    //! @param builder TensorRT builder object (must not be null)
+    //! @param config TensorRT builder config object (must not be null)
+    //! @param network TensorRT network definition (must not be null)
+    //! @return true if setup was successful, false otherwise
+    bool setupQwenDriveActionOptimizationProfile(
         nvinfer1::IBuilder& builder, nvinfer1::IBuilderConfig& config, nvinfer1::INetworkDefinition const& network);
 
     //! Copy and save the model configuration with builder config.

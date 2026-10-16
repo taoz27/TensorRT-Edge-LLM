@@ -27,9 +27,22 @@ namespace action
 //! Enum for supported action / trajectory head model types
 enum class ActionModelType
 {
-    ALPAMAYO1, //!< Alpamayo 1 trajectory prediction (flow-matching head)
-    UNKNOWN    //!< Unknown or unsupported action model type
+    ALPAMAYO1,  //!< Alpamayo 1 trajectory prediction (flow-matching head)
+    QWEN_DRIVE, //!< Qwen-Drive planning expert (clean-endpoint flow matching)
+    UNKNOWN     //!< Unknown or unsupported action model type
 };
+
+//! Convert string to ActionModelType enum
+//! @param modelTypeStr String representation of action model type (config.json "model_type")
+//! @return Corresponding ActionModelType enum value
+inline ActionModelType stringToActionModelType(std::string const& modelTypeStr)
+{
+    if (modelTypeStr == "alpamayo_r1")
+        return ActionModelType::ALPAMAYO1;
+    if (modelTypeStr == "qwen_drive_planning_expert")
+        return ActionModelType::QWEN_DRIVE;
+    return ActionModelType::UNKNOWN;
+}
 
 } // namespace action
 } // namespace trt_edgellm

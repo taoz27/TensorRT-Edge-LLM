@@ -334,6 +334,54 @@ inline constexpr char const* kDenoisedTrajectory = "denoised_trajectory";
 
 /*! @} */
 
+/*! @name Qwen-Drive planning expert bindings
+ * @{
+ */
+
+/*!
+ * @brief Dense logical scene KV length per request (VLM cache length at snapshot)
+ *
+ * Shape: [batch_size] (INT32)
+ */
+inline constexpr char const* kSceneLengths = "scene_lengths";
+
+/*!
+ * @brief Raw (unnormalized) ego history poses; the graph normalizes internally
+ *
+ * Shape: [batch_size, num_history_points, 3] (FLOAT32)
+ */
+inline constexpr char const* kSceneHistory = "history";
+
+/*!
+ * @brief Per-pose ego velocity for the planning expert
+ *
+ * Shape: [batch_size, num_history_points, 2] (FLOAT32)
+ */
+inline constexpr char const* kSceneHistoryVelocity = "history_velocity";
+
+/*!
+ * @brief Per-pose ego acceleration for the planning expert
+ *
+ * Shape: [batch_size, num_history_points, 2] (FLOAT32)
+ */
+inline constexpr char const* kSceneHistoryAcceleration = "history_acceleration";
+
+/*!
+ * @brief Ego status block (velocity, acceleration, one-hot driving command)
+ *
+ * Shape: [batch_size, 8] (FLOAT32)
+ */
+inline constexpr char const* kSceneEgoStatus = "ego_status";
+
+/*!
+ * @brief Navigation command class index for the planning expert
+ *
+ * Shape: [batch_size] (INT32)
+ */
+inline constexpr char const* kSceneNavCommand = "nav_command";
+
+/*! @} */
+
 /*! @name Recurrent State Bindings (Mamba / GDN / linear-attention layers)
  * @{
  */
@@ -806,6 +854,29 @@ inline std::string formatKCacheName(int32_t layerIdx, bool isPast = true)
 inline std::string formatVCacheName(int32_t layerIdx, bool isPast = true)
 {
     return std::string(isPast ? kVCacheTemplate : kPresentVCacheTemplate) + "_" + std::to_string(layerIdx);
+}
+
+/*!
+ * @brief Format Qwen-Drive scene K cache binding name for a scene KV slot
+ *
+ * Scene slot j carries the gathered KV of VLM layer full_attention_layers[j].
+ * Template: "scene_k_cache_{slot_idx}"
+ * Shape: [batch_size, num_kv_heads, max_kv_cache_capacity, head_dim] (FLOAT16)
+ */
+inline std::string formatSceneKCacheName(int32_t slotIdx)
+{
+    return "scene_k_cache_" + std::to_string(slotIdx);
+}
+
+/*!
+ * @brief Format Qwen-Drive scene V cache binding name for a scene KV slot
+ *
+ * Template: "scene_v_cache_{slot_idx}"
+ * Shape: [batch_size, num_kv_heads, max_kv_cache_capacity, head_dim] (FLOAT16)
+ */
+inline std::string formatSceneVCacheName(int32_t slotIdx)
+{
+    return "scene_v_cache_" + std::to_string(slotIdx);
 }
 
 /*!
