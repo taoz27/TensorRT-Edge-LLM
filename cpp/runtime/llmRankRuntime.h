@@ -19,6 +19,7 @@
 
 #include "action/actionKvBatch.h"
 #include "action/alpamayo1ActionRunner.h"
+#include "action/qwenDriveActionRunner.h"
 #include "common/hashUtils.h"
 #include "common/tensor.h"
 #include "multimodal/common/multimodalRunner.h"
@@ -279,6 +280,19 @@ public:
         void updateFinishStates();
         bool performBatchEvictAndSnapshot();
 
+        //! @name Qwen-Drive planning turn closure
+        //! The REASONING planning mode keeps the assistant turn open while the model
+        //! narrates its decision, then must splice the official turn ending (im_end +
+        //! newline) into the KV so the planning expert sees exactly the closed turn the
+        //! reference implementation prefills. DIRECT plans straight from the prompt
+        //! cache and generates nothing. Helpers identify a batch row's planning mode
+        //! through batchIndexMapping, which survives eviction-driven row moves.
+        //! @{
+        bool slotIsReasoning(int32_t batchIdx) const;
+        bool slotIsDirectPlanning(int32_t batchIdx) const;
+        void beginTurnClosure(int32_t batchIdx, bool terminatorIsImEnd);
+        //! @}
+
         LLMRankRuntime& mRuntime;
         DecodingInferenceContext& mContext;
         DecodingStrategy& mStrategy;
@@ -297,6 +311,10 @@ public:
         int32_t mStartOfChannelId{};
         int32_t mStartOfThinkId{};
         int32_t mTrajFutureStartId{};
+        int32_t mImEndId{};
+        //! Turn-ending tokens appended after im_end when closing a planning turn (the
+        //! tokenization of "\n"). Copied per slot into the pending closure queue.
+        std::vector<int32_t> mTurnNewlineIds;
         bool mIgnoreEos{};
         bool mHasActionRequest{};
     };
@@ -390,6 +408,14 @@ public:
      *  \param seed Random seed value; has no effect if no action runner is loaded
      */
     void setActionNoiseSeed(int32_t seed) noexcept;
+
+    /*! \brief Set the binary file the Qwen-Drive planner appends its noise draws to.
+
+     * Segment format per preprocess() call: int32 row count, then raw float32 rows
+     * (nWaypoints x actionDim each). Validation-only hook for the comparator
+     * injection flow; empty path disables dumping.
+     */
+    void setActionNoiseDumpPath(std::string const& path) noexcept;
 
     /*! \brief Enable visual-token pruning for supported VLM prefill execution. */
     void setVisualPrunerConfig(VisualPrunerConfig const& config);
@@ -534,6 +560,12 @@ private:
     //! @brief Build the strategy runtime reference bundle after common resources are allocated.
     void buildDecodingRuntimeContext();
 
+    //! @brief True when any action/planning head runner (Alpamayo or Qwen-Drive) is loaded.
+    bool hasActionRunner() const noexcept
+    {
+        return mActionRunner != nullptr || mQwenDriveActionRunner != nullptr;
+    }
+
     std::atomic<bool> mHandleRequestInProgress{false}; //!< Defensive overlap gate, not a thread-safety contract.
 
     //! Broadcast a sampled int32 token buffer when a parallel request supplies a callback.
@@ -584,7 +616,9 @@ private:
 
     std::unique_ptr<MultimodalRunner> mVisionRunner{nullptr};      //!< Vision multimodal runner (optional)
     std::unique_ptr<MultimodalRunner> mAudioRunner{nullptr};       //!< Audio multimodal runner (optional)
-    std::unique_ptr<Alpamayo1ActionRunner> mActionRunner{nullptr}; //!< Action/diffusion head runner (optional)
+    std::unique_ptr<Alpamayo1ActionRunner> mActionRunner{nullptr}; //!< Alpamayo action head runner (optional)
+    std::unique_ptr<QwenDriveActionRunner> mQwenDriveActionRunner{
+        nullptr}; //!< Qwen-Drive planning expert runner (optional)
     std::unique_ptr<ActionKvBatchCollector> mActionKvBatchCollector;
     tokenizer::Tokenizer* mTokenizer{nullptr};                 //!< Shared tokenizer owned by RuntimeCoordinator
     chat_template::ChatTemplate const* mChatTemplate{nullptr}; //!< Shared renderer owned by RuntimeCoordinator

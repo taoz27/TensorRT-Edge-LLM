@@ -251,6 +251,21 @@ bool VanillaDecoder::decodeStep(DecodingInferenceContext& context)
             context.currentGenerateLengths, context.batchIndexMapping, hostSelectedTokenIdsData, activeBatchSize);
     }
 
+    // Pending turn closure (Qwen-Drive REASONING planning): replace the slot's wasted
+    // sample with the next turn-ending token so its KV entry is committed by the normal
+    // decode path against the true preceding context (append-prefill equivalence).
+    ELLM_CHECK(static_cast<int32_t>(context.pendingTurnClosure.size()) == activeBatchSize,
+        "Turn-closure queue is not sized to the active batch.");
+    for (int32_t i = 0; i < activeBatchSize; ++i)
+    {
+        std::vector<int32_t>& closure = context.pendingTurnClosure[static_cast<size_t>(i)];
+        if (!closure.empty())
+        {
+            hostSelectedTokenIdsData[i] = closure.front();
+            closure.erase(closure.begin());
+        }
+    }
+
     decoder_utils::appendSampledTokens(context, hostSelectedTokenIdsData, activeBatchSize);
 
     if (context.hasGuidedDecoding)

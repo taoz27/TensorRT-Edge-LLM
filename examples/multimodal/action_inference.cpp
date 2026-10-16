@@ -25,6 +25,7 @@
 #include "profiling/timer.h"
 #include "runtime/llmInferenceRuntime.h"
 #include "runtime/llmRuntimeUtils.h"
+#include "runtime/streaming.h"
 #include <filesystem>
 #include <fstream>
 #include <getopt.h>
@@ -55,7 +56,8 @@ enum ActionInferenceOptionId : int
     BATCH_SIZE = 910,
     MAX_GENERATE_LENGTH = 911,
     NOISE_SEED = 912,
-    CHECKPOINT_DIR = 913
+    CHECKPOINT_DIR = 913,
+    NOISE_DUMP_PATH = 914
 };
 
 struct ActionInferenceArgs
@@ -76,6 +78,7 @@ struct ActionInferenceArgs
     int32_t batchSize{-1};         // -1 means use value from input file
     int64_t maxGenerateLength{-1}; // -1 means use value from input file
     int32_t noiseSeed{5};
+    std::string noiseDumpPath{""};
 };
 
 void printUsage(char const* programName)
@@ -107,6 +110,7 @@ void printUsage(char const* programName)
     std::cerr << "                            please specify them in the input JSON file instead of CLI" << std::endl;
     std::cerr << "  --noiseSeed               Random seed for action diffusion initial noise trajectory (default: 5)"
               << std::endl;
+    std::cerr << "  --noiseDumpPath           Binary file to append the Qwen-Drive planner noise draws to" << std::endl;
 }
 
 bool parseActionInferenceArgs(
@@ -125,7 +129,8 @@ bool parseActionInferenceArgs(
         {"dumpOutput", no_argument, 0, ActionInferenceOptionId::DUMP_OUTPUT},
         {"batchSize", required_argument, 0, ActionInferenceOptionId::BATCH_SIZE},
         {"maxGenerateLength", required_argument, 0, ActionInferenceOptionId::MAX_GENERATE_LENGTH},
-        {"noiseSeed", required_argument, 0, ActionInferenceOptionId::NOISE_SEED}, {0, 0, 0, 0}};
+        {"noiseSeed", required_argument, 0, ActionInferenceOptionId::NOISE_SEED},
+        {"noiseDumpPath", required_argument, 0, ActionInferenceOptionId::NOISE_DUMP_PATH}, {0, 0, 0, 0}};
 
     int opt;
     while ((opt = getopt_long(argc, argv, "", inferenceOptions, nullptr)) != -1)
@@ -201,6 +206,7 @@ bool parseActionInferenceArgs(
                 return false;
             }
             break;
+        case ActionInferenceOptionId::NOISE_DUMP_PATH: args.noiseDumpPath = optarg; break;
         default: return false;
         }
     }
@@ -405,6 +411,27 @@ std::pair<std::unordered_map<std::string, std::string>, std::vector<rt::LLMGener
                 std::vector<rt::Message> chatMessages;
                 std::vector<rt::imageUtils::ImageData> imageBuffers;
                 std::optional<std::vector<rt::PastTrajectoryPoint>> requestPastTrajectory;
+                std::optional<rt::PlanningScene> requestPlanningScene;
+
+                rt::PlanningMode planningMode = rt::PlanningMode::NONE;
+                if (requestItem.contains("planning_mode") && !requestItem["planning_mode"].is_null())
+                {
+                    std::string const planningModeStr = requestItem["planning_mode"].get<std::string>();
+                    if (planningModeStr == "direct")
+                    {
+                        planningMode = rt::PlanningMode::DIRECT;
+                    }
+                    else if (planningModeStr == "reasoning")
+                    {
+                        planningMode = rt::PlanningMode::REASONING;
+                    }
+                    else
+                    {
+                        check::check(planningModeStr == "none",
+                            format::fmtstr("planning_mode must be 'none', 'direct', or 'reasoning', but got: %s",
+                                planningModeStr.c_str()));
+                    }
+                }
 
                 // Enforce message count limits
                 check::check(messagesArray.size() <= limits::security::kMaxMessagesPerRequest,
@@ -500,11 +527,71 @@ std::pair<std::unordered_map<std::string, std::string>, std::vector<rt::LLMGener
                                 }
                                 requestPastTrajectory = std::move(traj);
                             }
+                            else if (msgContent.type == "driving_scene")
+                            {
+                                check::check(contentItemJson.contains("driving_scene")
+                                        && contentItemJson["driving_scene"].is_object(),
+                                    "Content type 'driving_scene' must have a 'driving_scene' object");
+                                auto const& sceneJson = contentItemJson["driving_scene"];
+
+                                rt::PlanningScene scene;
+                                auto parseFixedRows = [&sceneJson](std::string const& key, auto& rows, size_t cols) {
+                                    check::check(sceneJson.contains(key) && sceneJson[key].is_array(),
+                                        format::fmtstr("driving_scene field '%s' must be an array", key.c_str()));
+                                    check::check(sceneJson[key].size() == rows.size(),
+                                        format::fmtstr(
+                                            "driving_scene field '%s' must hold %zu rows", key.c_str(), rows.size()));
+                                    for (size_t i = 0; i < rows.size(); ++i)
+                                    {
+                                        auto const& row = sceneJson[key][i];
+                                        check::check(row.is_array() && row.size() == cols,
+                                            format::fmtstr(
+                                                "driving_scene field '%s' row %zu must be a length-%zu array",
+                                                key.c_str(), i, cols));
+                                        for (size_t j = 0; j < cols; ++j)
+                                        {
+                                            rows[i][j] = row[j].get<float>();
+                                        }
+                                    }
+                                };
+                                parseFixedRows("history", scene.history, 3);
+                                parseFixedRows("history_velocity", scene.historyVelocity, 2);
+                                parseFixedRows("history_acceleration", scene.historyAcceleration, 2);
+
+                                check::check(sceneJson.contains("ego_velocity") && sceneJson["ego_velocity"].is_array()
+                                        && sceneJson["ego_velocity"].size() == 2,
+                                    "driving_scene field 'ego_velocity' must be a length-2 array");
+                                scene.egoVelocity = {sceneJson["ego_velocity"][0].get<float>(),
+                                    sceneJson["ego_velocity"][1].get<float>()};
+                                check::check(sceneJson.contains("ego_acceleration")
+                                        && sceneJson["ego_acceleration"].is_array()
+                                        && sceneJson["ego_acceleration"].size() == 2,
+                                    "driving_scene field 'ego_acceleration' must be a length-2 array");
+                                scene.egoAcceleration = {sceneJson["ego_acceleration"][0].get<float>(),
+                                    sceneJson["ego_acceleration"][1].get<float>()};
+                                check::check(sceneJson.contains("driving_command")
+                                        && sceneJson["driving_command"].is_array()
+                                        && sceneJson["driving_command"].size() == 4,
+                                    "driving_scene field 'driving_command' must be a length-4 array");
+                                for (size_t j = 0; j < 4; ++j)
+                                {
+                                    scene.drivingCommand[j] = sceneJson["driving_command"][j].get<float>();
+                                }
+                                scene.navCommand = sceneJson.value("nav_command", 0);
+                                scene.numSamples = sceneJson.value("num_samples", 1);
+                                check::check(scene.numSamples >= 1, "driving_scene 'num_samples' must be >= 1");
+
+                                requestPlanningScene = std::move(scene);
+                                // The scene conditions the planner through request.planningScene;
+                                // it must not reach the chat template (the prompt carries no
+                                // scene text, and the template rejects unknown content types).
+                                continue;
+                            }
                             else
                             {
                                 throw std::runtime_error(
-                                    format::fmtstr("Alpamayo action content type must be 'text', 'image', or "
-                                                   "'trajectory', but got: %s",
+                                    format::fmtstr("Action content type must be 'text', 'image', 'trajectory', or "
+                                                   "'driving_scene', but got: %s",
                                         msgContent.type.c_str()));
                             }
 
@@ -524,6 +611,8 @@ std::pair<std::unordered_map<std::string, std::string>, std::vector<rt::LLMGener
                 request.messages = std::move(chatMessages);
                 request.imageBuffers = std::move(imageBuffers);
                 request.pastTrajectory = std::move(requestPastTrajectory);
+                request.planningScene = std::move(requestPlanningScene);
+                request.planningMode = planningMode;
                 batchRequest.requests.push_back(std::move(request));
             }
 
@@ -610,6 +699,11 @@ int main(int argc, char* argv[])
     }
     LOG_INFO("Using noise seed %d for action diffusion trajectory", args.noiseSeed);
     llmInferenceRuntime->setActionNoiseSeed(args.noiseSeed);
+    if (!args.noiseDumpPath.empty())
+    {
+        llmInferenceRuntime->setActionNoiseDumpPath(args.noiseDumpPath);
+        LOG_INFO("Qwen-Drive planner noise draws will be appended to %s", args.noiseDumpPath.c_str());
+    }
 
     // Perform warmup runs if requested
     if (args.warmup > 0)
@@ -697,6 +791,20 @@ int main(int argc, char* argv[])
             responseJson["output_text"] = sanitizeUtf8ForJson(outputText);
             responseJson["request_idx"] = flatRequestIdx++;
             responseJson["batch_idx"] = batchIdx;
+            // Termination evidence: the REASONING planning acceptance asserts on the
+            // finish reason and the closed-turn tail of the generated ids.
+            responseJson["finish_reason"] = requestStatus && batchIdx < response.finishReasons.size()
+                ? finishReasonName(response.finishReasons[batchIdx])
+                : "error";
+            if (requestStatus && batchIdx < response.outputIds.size())
+            {
+                nlohmann::json outputIdsJson = nlohmann::json::array();
+                for (int32_t const tokenId : response.outputIds[batchIdx])
+                {
+                    outputIdsJson.push_back(tokenId);
+                }
+                responseJson["output_ids"] = std::move(outputIdsJson);
+            }
             // Store messages for reference
             nlohmann::json messagesJson = nlohmann::json::array();
             for (auto const& msg : request.requests[batchIdx].messages)
@@ -751,6 +859,22 @@ int main(int argc, char* argv[])
                     trajectoryJson.push_back(nlohmann::json::array({pt.first, pt.second}));
                 }
                 responseJson["output_trajectory"] = trajectoryJson;
+            }
+            // Qwen-Drive planning trajectories: [noise sample][waypoint] of (x, y, heading)
+            if (batchIdx < response.outputPlanningTrajectories.size()
+                && !response.outputPlanningTrajectories[batchIdx].empty())
+            {
+                nlohmann::json planningJson = nlohmann::json::array();
+                for (auto const& sample : response.outputPlanningTrajectories[batchIdx])
+                {
+                    nlohmann::json sampleJson = nlohmann::json::array();
+                    for (auto const& pt : sample)
+                    {
+                        sampleJson.push_back(nlohmann::json::array({pt[0], pt[1], pt[2]}));
+                    }
+                    planningJson.push_back(std::move(sampleJson));
+                }
+                responseJson["output_planning_trajectory"] = std::move(planningJson);
             }
             outputData["responses"].push_back(responseJson);
         }

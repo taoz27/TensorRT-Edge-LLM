@@ -50,6 +50,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -617,19 +618,42 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
         // At least one multimodal runner must be available
         ELLM_CHECK(mAudioRunner || mVisionRunner, "No valid multimodal engine found in " + multimodalEngineDir);
 
-        // Try to load action expert from multimodalEngineDir/action
+        // Try to load action expert from multimodalEngineDir/action; the head type comes
+        // from action/config.json's model_type.
         try
         {
             std::string actionDir = multimodalEngineDir + "/action";
             LOG_INFO("Attempting to load Action runner from %s", actionDir.c_str());
-            auto actionRunner = std::make_unique<Alpamayo1ActionRunner>(
-                actionDir, mCheckpointDir, stream, mSharedResources->cacheManagers[0]->getKVCacheManager().getConfig());
+            std::ifstream actionConfigFile(actionDir + "/config.json");
+            ELLM_CHECK(actionConfigFile.good(), "Action config.json not found in " + actionDir);
+            nlohmann::json const actionConfig = nlohmann::json::parse(actionConfigFile);
+            auto const actionModelType
+                = action::stringToActionModelType(actionConfig.value("model_type", std::string{}));
+            ELLM_CHECK(actionModelType != action::ActionModelType::UNKNOWN,
+                "Unknown action model_type in " + actionDir + "/config.json");
+
+            auto const kvCacheConfig = mSharedResources->cacheManagers[0]->getKVCacheManager().getConfig();
+            std::unique_ptr<Alpamayo1ActionRunner> alpamayoRunner;
+            std::unique_ptr<QwenDriveActionRunner> qwenDriveRunner;
+            if (actionModelType == action::ActionModelType::ALPAMAYO1)
+            {
+                alpamayoRunner
+                    = std::make_unique<Alpamayo1ActionRunner>(actionDir, mCheckpointDir, stream, kvCacheConfig);
+            }
+            else
+            {
+                qwenDriveRunner
+                    = std::make_unique<QwenDriveActionRunner>(actionDir, mCheckpointDir, stream, kvCacheConfig);
+            }
             auto const& basePageTable = *mSharedResources->kvPageTables[0];
             auto actionKvBatchCollector = std::make_unique<ActionKvBatchCollector>(
                 mMaxRuntimeBatchSize, basePageTable.maxPagesPerSeq(), basePageTable.numPages());
-            mActionRunner = std::move(actionRunner);
+            mActionRunner = std::move(alpamayoRunner);
+            mQwenDriveActionRunner = std::move(qwenDriveRunner);
             mActionKvBatchCollector = std::move(actionKvBatchCollector);
-            LOG_INFO("Alpamayo 1 action expert loaded.");
+            LOG_INFO("%s loaded.",
+                actionModelType == action::ActionModelType::ALPAMAYO1 ? "Alpamayo 1 action expert"
+                                                                      : "Qwen-Drive planning expert");
         }
         catch (std::exception const& e)
         {
@@ -637,9 +661,10 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
         }
 
         // Validate that the action engine's max KV cache capacity matches the LLM engine's.
-        if (mActionRunner)
+        if (hasActionRunner())
         {
-            int32_t const actionMaxKVCacheCapacity = mActionRunner->getMaxKVCacheCapacity();
+            int32_t const actionMaxKVCacheCapacity = mActionRunner ? mActionRunner->getMaxKVCacheCapacity()
+                                                                   : mQwenDriveActionRunner->getMaxKVCacheCapacity();
             int32_t const llmMaxKVCacheCapacity = mDeployment.base.maxKVCacheCapacity;
             ELLM_CHECK(actionMaxKVCacheCapacity == llmMaxKVCacheCapacity,
                 format::fmtstr(
@@ -651,7 +676,7 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
 
     if (contextCacheConfig.enabled)
     {
-        ELLM_CHECK(mActionRunner == nullptr, "Context reuse cannot be enabled with action runners.");
+        ELLM_CHECK(!hasActionRunner(), "Context reuse cannot be enabled with action runners.");
         ELLM_CHECK(!mSharedResources->cacheManagers.empty()
                 && mSharedResources->cacheManagers.size() == mSharedResources->kvPageTables.size()
                 && mSharedResources->cacheManagers.size() <= 2,
@@ -695,7 +720,10 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
     int64_t const strategyContextMemorySize = mDecoderRegistry ? mDecoderRegistry->getRequiredContextMemorySize() : 0;
     int64_t const visionContextMemorySize = mVisionRunner ? mVisionRunner->getRequiredContextMemorySize() : 0;
     int64_t const audioContextMemorySize = mAudioRunner ? mAudioRunner->getRequiredContextMemorySize() : 0;
-    int64_t const actionContextMemorySize = mActionRunner ? mActionRunner->getRequiredContextMemorySize() : 0;
+    int64_t const alpamayoContextMemorySize = mActionRunner ? mActionRunner->getRequiredContextMemorySize() : 0;
+    int64_t const qwenDriveContextMemorySize
+        = mQwenDriveActionRunner ? mQwenDriveActionRunner->getRequiredContextMemorySize() : 0;
+    int64_t const actionContextMemorySize = std::max(alpamayoContextMemorySize, qwenDriveContextMemorySize);
     int64_t const sharedContextMemorySize = std::max({baseContextMemorySize, strategyContextMemorySize,
         visionContextMemorySize, audioContextMemorySize, actionContextMemorySize});
     mSharedExecContextMemory = rt::Tensor({sharedContextMemorySize}, rt::DeviceType::kGPU, nvinfer1::DataType::kUINT8,
@@ -716,6 +744,10 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
     if (mActionRunner)
     {
         mActionRunner->setContextMemory(mSharedExecContextMemory);
+    }
+    if (mQwenDriveActionRunner)
+    {
+        mQwenDriveActionRunner->setContextMemory(mSharedExecContextMemory);
     }
     LOG_INFO(
         "Setup shared execution context memory: %zu bytes (base requires: %zu, strategy requires: %zu, vision "
@@ -804,6 +836,18 @@ void LLMRankRuntime::setActionNoiseSeed(int32_t seed) noexcept
     {
         mActionRunner->setNoiseSeed(seed);
     }
+    if (mQwenDriveActionRunner)
+    {
+        mQwenDriveActionRunner->setNoiseSeed(seed);
+    }
+}
+
+void LLMRankRuntime::setActionNoiseDumpPath(std::string const& path) noexcept
+{
+    if (mQwenDriveActionRunner)
+    {
+        mQwenDriveActionRunner->setNoiseDumpPath(path);
+    }
 }
 
 std::optional<ContextCacheMetrics> LLMRankRuntime::getContextCacheMetrics() const noexcept
@@ -832,7 +876,7 @@ void LLMRankRuntime::setVisualPrunerConfig(VisualPrunerConfig const& config)
         LOG_WARNING("Visual-token pruning requires an mRoPE VLM engine (image token id present); leaving it disabled.");
         return;
     }
-    if (mActionRunner)
+    if (hasActionRunner())
     {
         LOG_WARNING("Visual-token pruning is not supported together with an action runner; leaving it disabled.");
         return;
@@ -921,14 +965,25 @@ LLMRankRuntime::GenerationSession::GenerationSession(LLMRankRuntime& runtime, De
     , mEndOfThinkId(reasoningEndMarkers(*runtime.mTokenizer)[1])
     , mStartOfChannelId(reasoningStartMarkers(*runtime.mTokenizer)[0])
     , mStartOfThinkId(reasoningStartMarkers(*runtime.mTokenizer)[1])
-    , mHasActionRequest(runtime.mActionRunner != nullptr
+    , mHasActionRequest(runtime.hasActionRunner()
           && std::any_of(request.requests.begin(), request.requests.end(),
-              [](auto const& req) { return req.pastTrajectory.has_value(); }))
+              [](auto const& req) { return req.pastTrajectory.has_value() || req.planningMode != PlanningMode::NONE; }))
 {
     // Alpamayo 1 marks the start of the trajectory block with a dedicated token.
     if (mRuntime.mActionRunner && mRuntime.mActionRunner->getModelType() == action::ActionModelType::ALPAMAYO1)
     {
         mTrajFutureStartId = static_cast<int32_t>(mRuntime.mTokenizer->getTokenId("<|traj_future_start|>"));
+    }
+
+    // Qwen-Drive planning: REASONING closes its turn by force-feeding the official ending
+    // ([im_end, newline]) through the vanilla decode path; DIRECT plans without generating.
+    // Both ids come from the tokenizer the action preprocess validated for planning prompts.
+    tokenizer::TokenToRanks const& specialTokens = mRuntime.mTokenizer->getSpecialTokensEncoder();
+    auto const itImEnd = specialTokens.find("<|im_end|>");
+    if (itImEnd != specialTokens.end())
+    {
+        mImEndId = itImEnd->second;
+        mTurnNewlineIds = mRuntime.mTokenizer->encode("\n");
     }
 
     // Few-layer-validation / fixed-output perf: when EDGELLM_IGNORE_EOS is set, suppress
@@ -1021,6 +1076,52 @@ void LLMRankRuntime::GenerationSession::updateThinkingDone()
     }
 }
 
+bool LLMRankRuntime::GenerationSession::slotIsReasoning(int32_t batchIdx) const
+{
+    if (!mHasActionRequest)
+    {
+        return false;
+    }
+    int32_t const originalIdx = mContext.batchIndexMapping[static_cast<size_t>(batchIdx)];
+    return originalIdx >= 0 && originalIdx < static_cast<int32_t>(mRequest.requests.size())
+        && mRequest.requests[static_cast<size_t>(originalIdx)].planningMode == PlanningMode::REASONING;
+}
+
+bool LLMRankRuntime::GenerationSession::slotIsDirectPlanning(int32_t batchIdx) const
+{
+    if (!mHasActionRequest)
+    {
+        return false;
+    }
+    int32_t const originalIdx = mContext.batchIndexMapping[static_cast<size_t>(batchIdx)];
+    return originalIdx >= 0 && originalIdx < static_cast<int32_t>(mRequest.requests.size())
+        && mRequest.requests[static_cast<size_t>(originalIdx)].planningMode == PlanningMode::DIRECT;
+}
+
+void LLMRankRuntime::GenerationSession::beginTurnClosure(int32_t batchIdx, bool terminatorIsImEnd)
+{
+    ELLM_CHECK(mImEndId >= 0 && !mTurnNewlineIds.empty(),
+        "Planning turn closure requires <|im_end|> and the newline tokenization in the tokenizer.");
+    auto& closure = mContext.pendingTurnClosure[static_cast<size_t>(batchIdx)];
+    ELLM_CHECK(closure.empty() && mContext.turnClosureRounds[batchIdx] == 0,
+        "Planning turn closure started while one is already in flight.");
+    // The terminating sample sits at the tail of tokenIds but has not been committed to
+    // KV yet. When it is im_end itself, the next decode round commits it and only the
+    // newline tail must be forced; otherwise the full official ending follows.
+    if (terminatorIsImEnd)
+    {
+        closure = mTurnNewlineIds;
+    }
+    else
+    {
+        closure.push_back(mImEndId);
+        closure.insert(closure.end(), mTurnNewlineIds.begin(), mTurnNewlineIds.end());
+    }
+    // Queue length + 1: after the last forced token is committed, one more round runs
+    // whose wasted sample is discarded by updateFinishStates.
+    mContext.turnClosureRounds[static_cast<size_t>(batchIdx)] = static_cast<int32_t>(closure.size()) + 1;
+}
+
 void LLMRankRuntime::GenerationSession::updateFinishStates()
 {
     for (int32_t i = 0; i < mContext.activeBatchSize; ++i)
@@ -1030,6 +1131,24 @@ void LLMRankRuntime::GenerationSession::updateFinishStates()
             continue; // Respect first-writer-wins (cancel may have fired).
         }
         auto& s = mContext.slotStreams[i];
+        // Turn closure in flight: the vanilla decoder force-feeds the queue one token
+        // per round, so EOS/length/stop-word termination is suspended. On the closing
+        // round the queue is empty and the decoder appended one wasted sample; drop it
+        // so the token list and the snapshot's KV both end at the official turn ending.
+        if (mContext.turnClosureRounds[static_cast<size_t>(i)] > 0)
+        {
+            if (--mContext.turnClosureRounds[static_cast<size_t>(i)] == 0)
+            {
+                ELLM_CHECK(!mContext.tokenIds[static_cast<size_t>(i)].empty(),
+                    "Turn-closing round found an empty token list.");
+                mContext.tokenIds[static_cast<size_t>(i)].pop_back();
+                mContext.currentGenerateLengths[static_cast<size_t>(i)] -= 1;
+                mContext.finishedStates[i] = 1;
+                LOG_DEBUG("Batch %d finished after turn closure, reason: %d", i,
+                    static_cast<int32_t>(mContext.slotStreams[static_cast<size_t>(i)].terminalReason));
+            }
+            continue;
+        }
         // terminalReason is set for all slots; non-streaming slots surface it via
         // BatchResult.terminalReason -> response.finishReasons.
         if (mHasActionRequest && mContext.batchIndexMapping[i] < static_cast<int32_t>(mRequest.requests.size())
@@ -1058,6 +1177,23 @@ void LLMRankRuntime::GenerationSession::updateFinishStates()
                 {
                     isEos = false;
                 }
+                // Qwen-Drive REASONING keeps the turn open: a terminator starts the turn
+                // closure instead of finishing the slot, so the official ending is
+                // committed to KV before the planning snapshot fires.
+                if ((isEos || lastToken == mImEndId) && slotIsReasoning(i))
+                {
+                    bool const terminatorIsImEnd = (lastToken == mImEndId);
+                    if (!terminatorIsImEnd)
+                    {
+                        // Foreign EOS: the official closed turn stops before this sample.
+                        mContext.tokenIds[static_cast<size_t>(i)].pop_back();
+                        mContext.currentGenerateLengths[static_cast<size_t>(i)] -= 1;
+                    }
+                    beginTurnClosure(i, terminatorIsImEnd);
+                    s.terminalReason = FinishReason::kEndId;
+                    LOG_DEBUG("Batch %d started turn closure at terminator %d", i, lastToken);
+                    continue;
+                }
                 if (isEos)
                 {
                     mContext.finishedStates[i] = 1;
@@ -1070,6 +1206,16 @@ void LLMRankRuntime::GenerationSession::updateFinishStates()
         // Check max length
         if (mContext.currentGenerateLengths[i] >= mContext.maxGenerateLength)
         {
+            // Qwen-Drive REASONING hit the reasoning-token cap: the last sample stays as
+            // content and the closure appends the full official ending.
+            if (slotIsReasoning(i))
+            {
+                beginTurnClosure(i, /*terminatorIsImEnd=*/false);
+                s.terminalReason = FinishReason::kLength;
+                LOG_DEBUG("Batch %d started turn closure, reason: max_length (%d tokens)", i,
+                    mContext.currentGenerateLengths[i]);
+                continue;
+            }
             mContext.finishedStates[i] = 1;
             s.terminalReason = FinishReason::kLength;
             LOG_DEBUG("Batch %d finished, total tokens=%d, reason: max_length", i, mContext.currentGenerateLengths[i]);
@@ -1111,6 +1257,23 @@ bool LLMRankRuntime::GenerationSession::performBatchEvictAndSnapshot()
 
 bool LLMRankRuntime::GenerationSession::primeFromPrefill()
 {
+    // Qwen-Drive DIRECT planning generates nothing: the prompt cache alone feeds the
+    // planning expert. Every non-diffusion prefill samples one lookahead token anyway;
+    // drop it before it can travel the decode path, and retire the slot right here so
+    // the first evict+snapshot captures the bare prompt KV (the official prompt length).
+    for (int32_t i = 0; i < mContext.activeBatchSize; ++i)
+    {
+        if (!mContext.finishedStates[i] && slotIsDirectPlanning(i))
+        {
+            ELLM_CHECK(!mContext.tokenIds[static_cast<size_t>(i)].empty(),
+                "DIRECT planning slot has no prompt tokens to trim.");
+            mContext.tokenIds[static_cast<size_t>(i)].pop_back();
+            mContext.currentGenerateLengths[static_cast<size_t>(i)] -= 1;
+            mContext.finishedStates[i] = 1;
+            mContext.slotStreams[static_cast<size_t>(i)].terminalReason = FinishReason::kEndId;
+            LOG_DEBUG("Batch %d finished without generation, reason: DIRECT planning", i);
+        }
+    }
 
     // Post-prefill per-iter pipeline:
     //   cancel → decode (emitDelta + stop match) → finalize (EOS/length/stop) → emit
@@ -1404,7 +1567,7 @@ LLMRankRuntime::GenerationSession::AdmissionIntent LLMRankRuntime::GenerationSes
 {
     ELLM_CHECK(request.requests.size() == 1, "admitRequest admits one sequence at a time.");
     auto const& item = request.requests.front();
-    ELLM_CHECK(!item.pastTrajectory.has_value(),
+    ELLM_CHECK(!item.pastTrajectory.has_value() && item.planningMode == PlanningMode::NONE,
         "admitRequest cannot take an action request; trajectory execution founds its own batch.");
 
     SlotSeed seed;
@@ -1750,6 +1913,7 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
     response.outputTexts.clear();
     response.logprobs.clear();
     response.outputTrajectories.clear();
+    response.outputPlanningTrajectories.clear();
     response.finishReasons.clear();
     response.inputTokenCounts.clear();
     response.specVerifyCounts.clear();
@@ -1820,8 +1984,7 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         mDeployment.base.maxNumSequences, mDeployment.base.maxQueryLength, mDeployment.base.maxPhysicalTokens,
         mDeployment.base.recurrentPoolRows, /* mixedStepSupported = */ false});
     context.layerDebugger = LayerDebugger::fromEnv();
-    bool const supportsMultimodalInput
-        = (mAudioRunner != nullptr) || (mVisionRunner != nullptr) || (mActionRunner != nullptr);
+    bool const supportsMultimodalInput = (mAudioRunner != nullptr) || (mVisionRunner != nullptr) || hasActionRunner();
 
     if (supportsMultimodalInput)
     {
@@ -1853,14 +2016,29 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         }
     }
 
-    bool const hasActionRequest = mActionRunner != nullptr
+    bool const hasActionRequest = hasActionRunner()
         && std::any_of(request.requests.begin(), request.requests.end(),
-            [](auto const& req) { return req.pastTrajectory.has_value(); });
+            [](auto const& req) { return req.pastTrajectory.has_value() || req.planningMode != PlanningMode::NONE; });
     generation->hasActionRequest = hasActionRequest;
     if (hasActionRequest)
     {
         ELLM_CHECK(mActionKvBatchCollector != nullptr, "Action KV batch collector was not initialized");
-        if (mVisionRunner == nullptr || mVisionRunner->getModelType() != multimodal::ModelType::QWEN3_VL)
+        if (mVisionRunner == nullptr)
+        {
+            LOG_ERROR("Action requests require a vision runner for MRoPE deltas.");
+            return nullptr;
+        }
+        auto const visionModelType = mVisionRunner->getModelType();
+        if (mQwenDriveActionRunner)
+        {
+            // The Qwen-Drive VLM dispatches to the same QwenViTRunner under QWEN3_5.
+            if (visionModelType != multimodal::ModelType::QWEN3_VL && visionModelType != multimodal::ModelType::QWEN3_5)
+            {
+                LOG_ERROR("QwenDriveActionRunner requires a Qwen3-VL/Qwen3.5 vision runner for MRoPE deltas.");
+                return nullptr;
+            }
+        }
+        else if (visionModelType != multimodal::ModelType::QWEN3_VL)
         {
             LOG_ERROR("Alpamayo1ActionRunner requires a Qwen3-VL vision runner for MRoPE deltas.");
             return nullptr;
@@ -1874,12 +2052,23 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
             return nullptr;
         }
         std::vector<bool> actionSlots;
+        std::vector<int32_t> sampleCounts;
         actionSlots.reserve(request.requests.size());
+        sampleCounts.reserve(request.requests.size());
         for (auto const& slot : request.requests)
         {
-            actionSlots.push_back(slot.pastTrajectory.has_value());
+            bool const isActionSlot = slot.pastTrajectory.has_value() || slot.planningMode != PlanningMode::NONE;
+            actionSlots.push_back(isActionSlot);
+            sampleCounts.push_back(isActionSlot && slot.planningScene.has_value() ? slot.planningScene->numSamples : 1);
         }
-        mActionKvBatchCollector->beginRequest(actionSlots, ropeDeltas);
+        if (mQwenDriveActionRunner)
+        {
+            mActionKvBatchCollector->beginRequest(actionSlots, ropeDeltas, sampleCounts);
+        }
+        else
+        {
+            mActionKvBatchCollector->beginRequest(actionSlots, ropeDeltas);
+        }
     }
 
     // Only the cache-miss suffix reaches a prefill call, so maxInputLen is checked in
@@ -2354,26 +2543,50 @@ bool LLMRankRuntime::finishGeneration(SteppedGeneration& generation, LLMGenerati
     {
         rt::ActionKvBatchView const actionKvBatch = mActionKvBatchCollector->materialize(stream);
         rt::HybridCacheManager const& kvcache = *mSharedResources->cacheManagers[0];
-        std::vector<std::vector<rt::FutureTrajectoryPoint>> trajectories
-            = mActionRunner->sampleTrajectory(stream, kvcache, actionKvBatch);
-        if (trajectories.size() != static_cast<size_t>(actionKvBatch.batchSize))
-        {
-            LOG_ERROR("Alpamayo1ActionRunner trajectory sampling failed.");
-            return false;
-        }
         auto const& originalRequestIndices = mActionKvBatchCollector->originalRequestIndices();
-        ELLM_CHECK(response.outputTrajectories.size() == request.requests.size(),
-            "Action trajectory output batch does not match the request batch");
-        ELLM_CHECK(trajectories.size() == originalRequestIndices.size(),
+        ELLM_CHECK(static_cast<int32_t>(originalRequestIndices.size()) == actionKvBatch.batchSize,
             "Action trajectory count does not match the materialized Action batch");
-        for (size_t denseIndex = 0; denseIndex < trajectories.size(); ++denseIndex)
+        if (mActionRunner)
         {
-            int32_t const originalIndex = originalRequestIndices[denseIndex];
-            ELLM_CHECK(originalIndex >= 0 && originalIndex < static_cast<int32_t>(response.outputTrajectories.size()),
-                "Action trajectory original request index is out of range");
-            ELLM_CHECK(response.outputTrajectories[static_cast<size_t>(originalIndex)].empty(),
-                "Action trajectory output slot was already populated");
-            response.outputTrajectories[static_cast<size_t>(originalIndex)] = std::move(trajectories[denseIndex]);
+            std::vector<std::vector<rt::FutureTrajectoryPoint>> trajectories
+                = mActionRunner->sampleTrajectory(stream, kvcache, actionKvBatch);
+            if (trajectories.size() != static_cast<size_t>(actionKvBatch.batchSize))
+            {
+                LOG_ERROR("Alpamayo1ActionRunner trajectory sampling failed.");
+                return false;
+            }
+            ELLM_CHECK(response.outputTrajectories.size() == request.requests.size(),
+                "Action trajectory output batch does not match the request batch");
+            for (size_t denseIndex = 0; denseIndex < trajectories.size(); ++denseIndex)
+            {
+                int32_t const originalIndex = originalRequestIndices[denseIndex];
+                ELLM_CHECK(
+                    originalIndex >= 0 && originalIndex < static_cast<int32_t>(response.outputTrajectories.size()),
+                    "Action trajectory original request index is out of range");
+                ELLM_CHECK(response.outputTrajectories[static_cast<size_t>(originalIndex)].empty(),
+                    "Action trajectory output slot was already populated");
+                response.outputTrajectories[static_cast<size_t>(originalIndex)] = std::move(trajectories[denseIndex]);
+            }
+        }
+        else
+        {
+            std::vector<std::vector<std::array<float, 3>>> trajectories
+                = mQwenDriveActionRunner->sampleTrajectory(stream, kvcache, actionKvBatch);
+            if (trajectories.size() != static_cast<size_t>(actionKvBatch.batchSize))
+            {
+                LOG_ERROR("QwenDriveActionRunner trajectory sampling failed.");
+                return false;
+            }
+            response.outputPlanningTrajectories.resize(request.requests.size());
+            for (size_t denseIndex = 0; denseIndex < trajectories.size(); ++denseIndex)
+            {
+                int32_t const originalIndex = originalRequestIndices[denseIndex];
+                ELLM_CHECK(originalIndex >= 0
+                        && originalIndex < static_cast<int32_t>(response.outputPlanningTrajectories.size()),
+                    "Planning trajectory original request index is out of range");
+                response.outputPlanningTrajectories[static_cast<size_t>(originalIndex)].push_back(
+                    std::move(trajectories[denseIndex]));
+            }
         }
     }
 
@@ -2389,6 +2602,8 @@ bool LLMRankRuntime::validateRequestConfig(LLMGenerationRequest const& request)
         request.requests.begin(), request.requests.end(), [](auto const& req) { return !req.imageBuffers.empty(); });
     bool const hasTrajectoryHistory = std::any_of(request.requests.begin(), request.requests.end(),
         [](auto const& req) { return req.pastTrajectory.has_value(); });
+    bool const hasPlanningRequest = std::any_of(request.requests.begin(), request.requests.end(),
+        [](auto const& req) { return req.planningMode != PlanningMode::NONE; });
 
     if (activeBatchSize == 0)
     {
@@ -2437,6 +2652,46 @@ bool LLMRankRuntime::validateRequestConfig(LLMGenerationRequest const& request)
             LOG_ERROR("Request %d in batch is empty: no messages or pre-tokenized input provided", i);
             return false;
         }
+        if (request.requests[i].planningMode != PlanningMode::NONE)
+        {
+            if (!request.requests[i].planningScene.has_value())
+            {
+                LOG_ERROR("Request %d asks for trajectory planning but provides no planning scene.", i);
+                return false;
+            }
+            // REASONING closes its turn by force-feeding the ending through the vanilla
+            // decode path (turn closure); combinations that do not ride on that path are
+            // rejected here. DIRECT plans from the prefill cache alone.
+            if (request.requests[i].planningMode == PlanningMode::REASONING)
+            {
+                if (mDeployment.specDecodeMode() != SpecDecodeMode::kNONE && !request.disableSpecDecode)
+                {
+                    LOG_ERROR("Request %d uses REASONING planning, which the speculative decoder does not support.", i);
+                    return false;
+                }
+                if (!request.streamChannels.empty())
+                {
+                    LOG_ERROR("Request %d uses REASONING planning, which does not support streaming.", i);
+                    return false;
+                }
+                if (request.saveSystemPromptKVCache)
+                {
+                    LOG_ERROR(
+                        "Request %d uses REASONING planning, which does not support system-prompt KV capture.", i);
+                    return false;
+                }
+                if (request.requests[i].guidedDecoding.has_value())
+                {
+                    LOG_ERROR("Request %d uses REASONING planning, which does not support guided decoding.", i);
+                    return false;
+                }
+                if (!request.requests[i].stopStrings.empty())
+                {
+                    LOG_ERROR("Request %d uses REASONING planning, which does not support stop strings.", i);
+                    return false;
+                }
+            }
+        }
         if (request.requests[i].guidedDecoding.has_value())
         {
             // Batch-level, unlike a compile failure: an unsupported guide is a request
@@ -2482,9 +2737,16 @@ bool LLMRankRuntime::validateRequestConfig(LLMGenerationRequest const& request)
         LOG_ERROR("Request contains vision input, but this runtime does not have a vision runner.");
         return false;
     }
-    if (hasTrajectoryHistory && !mActionRunner)
+    if (hasTrajectoryHistory && !hasActionRunner())
     {
         LOG_ERROR("Request contains trajectory history input, but this runtime does not have an action runner.");
+        return false;
+    }
+    if (hasPlanningRequest && !mQwenDriveActionRunner)
+    {
+        LOG_ERROR(
+            "Request asks for trajectory planning, but this runtime does not have the Qwen-Drive planning "
+            "expert loaded.");
         return false;
     }
     if (mDeployment.base.useVisionBidirectionalAttention && request.saveSystemPromptKVCache)
@@ -2506,6 +2768,8 @@ bool LLMRankRuntime::multiModalRuntimePreprocess(LLMGenerationRequest const& req
         request.requests.begin(), request.requests.end(), [](auto const& req) { return !req.imageBuffers.empty(); });
     bool const hasTrajectoryHistory = std::any_of(request.requests.begin(), request.requests.end(),
         [](auto const& req) { return req.pastTrajectory.has_value(); });
+    bool const hasPlanningRequest = std::any_of(request.requests.begin(), request.requests.end(),
+        [](auto const& req) { return req.planningMode != PlanningMode::NONE; });
 
     // Clear request-scoped multimodal state up front so previous requests cannot leak through reused runtime members.
     context.visualEmbeddings = std::nullopt;
@@ -2770,6 +3034,19 @@ bool LLMRankRuntime::multiModalRuntimePreprocess(LLMGenerationRequest const& req
         if (!mActionRunner->preprocess(request, batchedInputIds, mTokenizer))
         {
             LOG_ERROR("LLMRankRuntime(): Trajectory history preprocessing failed. This request cannot be handled.");
+            return false;
+        }
+    }
+    else if (hasPlanningRequest && mQwenDriveActionRunner)
+    {
+        LOG_INFO("Processing planning scene inputs");
+        if (!hasAudio && !hasVision && batchedInputIds.empty() && !appendPreparedTextInputIds())
+        {
+            return false;
+        }
+        if (!mQwenDriveActionRunner->preprocess(request, batchedInputIds, mTokenizer))
+        {
+            LOG_ERROR("LLMRankRuntime(): Planning scene preprocessing failed. This request cannot be handled.");
             return false;
         }
     }
@@ -4068,6 +4345,8 @@ bool LLMRankRuntime::performBatchEvict(
     rt::compactVector(batchMapping, context.finishedStates);
     rt::compactVector(batchMapping, context.thinkingDone);
     rt::compactVector(batchMapping, context.guidedReasoningEnded);
+    rt::compactVector(batchMapping, context.pendingTurnClosure);
+    rt::compactVector(batchMapping, context.turnClosureRounds);
     // Same slot numbering as the vectors above, so it must be reindexed at the same moment;
     // skipping it migrates a constraint onto a different request.
     mGuidedDecoder.compactSlots(batchMapping);

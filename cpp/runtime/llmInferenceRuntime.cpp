@@ -201,6 +201,14 @@ void LLMInferenceRuntime::setActionNoiseSeed(int32_t seed)
     }
 }
 
+void LLMInferenceRuntime::setActionNoiseDumpPath(std::string const& path)
+{
+    if (mCoordinator != nullptr)
+    {
+        rootRuntime().setActionNoiseDumpPath(path);
+    }
+}
+
 void LLMInferenceRuntime::setVisualPrunerConfig(VisualPrunerConfig const& config)
 {
     ELLM_CHECK(mCoordinator != nullptr, "Runtime coordinator is not initialized.");

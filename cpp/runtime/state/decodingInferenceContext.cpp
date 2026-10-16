@@ -46,6 +46,8 @@ void exchangeExecutionRows(DecodingInferenceContext& context, size_t a, size_t b
     swap(context.batchIndexMapping[a], context.batchIndexMapping[b]);
     swap(context.thinkingDone[a], context.thinkingDone[b]);
     swap(context.guidedReasoningEnded[a], context.guidedReasoningEnded[b]);
+    swap(context.pendingTurnClosure[a], context.pendingTurnClosure[b]);
+    swap(context.turnClosureRounds[a], context.turnClosureRounds[b]);
     swap(context.callbackEmittedTokenCounts[a], context.callbackEmittedTokenCounts[b]);
     swap(context.slotStreams[a], context.slotStreams[b]);
     swap(context.stopStringsPerSlot[a], context.stopStringsPerSlot[b]);
@@ -137,6 +139,8 @@ int32_t DecodingInferenceContext::appendSlot(SlotSeed seed, SequenceIdentity ide
     batchIndexMapping.reserve(nextSize);
     thinkingDone.reserve(nextSize);
     guidedReasoningEnded.reserve(nextSize);
+    pendingTurnClosure.reserve(nextSize);
+    turnClosureRounds.reserve(nextSize);
     callbackEmittedTokenCounts.reserve(nextSize);
     slotStreams.reserve(nextSize);
     stopStringsPerSlot.reserve(nextSize);
@@ -171,6 +175,9 @@ int32_t DecodingInferenceContext::appendSlot(SlotSeed seed, SequenceIdentity ide
     // seating swaps do not cover them), but the vectors stay rectangular either way.
     thinkingDone.push_back(0);
     guidedReasoningEnded.push_back(0);
+    // No turn closure is in flight for a slot that has not generated anything yet.
+    pendingTurnClosure.emplace_back();
+    turnClosureRounds.push_back(0);
 
     // Seeded to the prompt length so streaming and callbacks emit only generated tokens, exactly as
     // a slot set up at request start is seeded.
@@ -239,7 +246,8 @@ bool DecodingInferenceContext::perSlotSizesConsistent() const noexcept
         && effectivePrefillLengths.size() == expected && prefillStartLengths.size() == expected
         && committedLengths.size() == expected && requestIds.size() == expected && residentRefs.size() == expected
         && finishedStates.size() == expected && batchIndexMapping.size() == expected && thinkingDone.size() == expected
-        && guidedReasoningEnded.size() == expected && callbackEmittedTokenCounts.size() == expected
+        && guidedReasoningEnded.size() == expected && pendingTurnClosure.size() == expected
+        && turnClosureRounds.size() == expected && callbackEmittedTokenCounts.size() == expected
         && slotStreams.size() == expected && stopStringsPerSlot.size() == expected
         && logitBiasPerSlot.size() == expected && stepLogprobs.size() == expected
         && (prunedPrefillTokens.empty() || prunedPrefillTokens.size() == expected);
@@ -267,6 +275,10 @@ void DecodingInferenceContext::initialize(int32_t batchSize, int32_t maxGenLengt
     thinkingDone.resize(batchSize, 0);
     guidedReasoningEnded.clear();
     guidedReasoningEnded.resize(batchSize, 0);
+    pendingTurnClosure.clear();
+    pendingTurnClosure.resize(batchSize);
+    turnClosureRounds.clear();
+    turnClosureRounds.resize(batchSize, 0);
     acceptedDraftTokens.assign(batchSize, 0);
     proposedDraftTokens.assign(batchSize, 0);
     slotStreams.clear();

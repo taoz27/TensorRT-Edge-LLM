@@ -42,7 +42,9 @@ constexpr int kReasonableMaxBatchSize = 16;
 // Validation limits for message parsing.
 constexpr size_t kMaxMessageContentSizeBytes = 128 * 1024; // 128KB per content item
 constexpr size_t kMaxMessagesPerRequest = 64;
-constexpr size_t kMaxContentItemsPerMessage = 18;
+// Qwen-Drive's native camera contract (3 views x 4 frames, each frame preceded by
+// its "frame: N" text) needs 26 content blocks per user message.
+constexpr size_t kMaxContentItemsPerMessage = 36;
 // Match vLLM's MAX_NUM_LOGIT_BIAS_TOKENS sparse logit-bias guardrail.
 constexpr size_t kMaxLogitBiasTokens = 1024;
 constexpr float kMinLogitBias = -100.0F;

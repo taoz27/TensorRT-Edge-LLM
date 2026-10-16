@@ -105,6 +105,10 @@ public:
 
     void setActionNoiseSeed(int32_t seed);
 
+    /*! \brief Set the binary file the Qwen-Drive planner appends its noise draws to
+     * (validation only). Empty path disables dumping. */
+    void setActionNoiseDumpPath(std::string const& path);
+
     /*! \brief Enable visual-token pruning for supported single-device VLM execution. */
     void setVisualPrunerConfig(VisualPrunerConfig const& config);
 

@@ -186,6 +186,18 @@ struct DecodingInferenceContext
     //! it starts open when the request has thinking off.
     std::vector<int8_t> guidedReasoningEnded;
 
+    //! Per-slot pending turn-ending tokens for the append-prefill closure (Qwen-Drive
+    //! REASONING planning). Built when the slot's content generation terminates, then
+    //! consumed one per vanilla decode round: the decoder overwrites the slot's wasted
+    //! sample with the queue head, so each closing token's KV entry is computed against
+    //! the true preceding context instead of being appended after a truncated history.
+    std::vector<std::vector<int32_t>> pendingTurnClosure;
+    //! Remaining rounds in the slot's active closure: queue length + 1 when built (the
+    //! trailing round discards one wasted sample). Decremented by updateFinishStates
+    //! each round; 0 = no closure in flight. A non-zero value also gates that slot's
+    //! EOS/length/stop-word termination for the closure's duration.
+    std::vector<int32_t> turnClosureRounds;
+
     std::unordered_map<int32_t, BatchResult> completedBatches; //!< Results of completed batches
     std::vector<int32_t> batchIndexMapping;                    //!< Maps current batch index to original index
     std::vector<SlotStreamState> slotStreams;                  //!< Per-slot streaming state

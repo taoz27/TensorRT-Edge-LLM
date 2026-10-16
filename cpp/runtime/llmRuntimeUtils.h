@@ -23,6 +23,7 @@
 #include "runtime/imageUtils.h"
 #include "runtime/state/contextCache/contextCacheConfig.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -170,6 +171,38 @@ struct GuidedDecodingParams
 //! Human-readable name for logs and error messages.
 char const* guideTypeName(GuideType type);
 
+/*! \brief Driving-scene conditioning for the Qwen-Drive planning expert.
+
+    Fixed-size arrays mirror the exported planner graph's input shapes: 16 history
+    poses (x, y, heading), per-pose velocity and acceleration (vx, vy / ax, ay), and
+    the 8-wide ego status block (velocity, acceleration, one-hot driving command).
+    Raw physical units; the graph normalizes internally.
+ */
+struct PlanningScene
+{
+    std::array<std::array<float, 3>, 16> history{};
+    std::array<std::array<float, 2>, 16> historyVelocity{};
+    std::array<std::array<float, 2>, 16> historyAcceleration{};
+    std::array<float, 2> egoVelocity{};
+    std::array<float, 2> egoAcceleration{};
+    std::array<float, 4> drivingCommand{};
+    int32_t navCommand{0}; //!< 0 = NAV_COMMAND_NONE-style class index (< nav_command_classes)
+    int32_t numSamples{1}; //!< Independent noise draws requested for this scene
+};
+
+/*! \brief Qwen-Drive planning request mode.
+
+    Like Request::pastTrajectory, these fields only steer request-local prefill and
+    post-generation action inference; requests that differ on them may still share a
+    forward pass, so they are not listed in scheduler/batchCompatibility.cpp.
+ */
+enum class PlanningMode
+{
+    NONE,     //!< Text generation only; no trajectory output.
+    DIRECT,   //!< Close the assistant turn at prefill and plan immediately.
+    REASONING //!< Let the model reason, extend the cache with the turn ending, then plan.
+};
+
 /*! \brief LLM Generation Request structure
  */
 enum class SpecProposalSampling : uint8_t
@@ -206,6 +239,9 @@ struct LLMGenerationRequest
         std::vector<rt::audioUtils::AudioData> audioBuffers; //!< Optional audio data for multimodal inputs (Qwen3-Omni)
         std::optional<std::vector<PastTrajectoryPoint>>
             pastTrajectory; //!< Optional past trajectory for Alpamayo (e.g. ego x,y,z history)
+        std::optional<PlanningScene>
+            planningScene; //!< Optional driving-scene conditioning for the Qwen-Drive planning expert
+        PlanningMode planningMode{PlanningMode::NONE}; //!< Trajectory-request mode (Qwen-Drive; NONE for plain text)
 
         //! Stop strings; generation halts on the earliest match and trims it from output.
         std::vector<std::string> stopStrings;
@@ -305,6 +341,9 @@ struct LLMGenerationResponse
     std::vector<std::vector<std::vector<LogprobEntry>>> logprobs;
     //!< Future trajectory waypoints (e.g. accel, kappa) per batch item; populated when action engine is used
     std::vector<std::vector<FutureTrajectoryPoint>> outputTrajectories;
+    //!< Qwen-Drive planning trajectories: [request][noise sample][waypoint] of (x, y, heading), populated
+    //!< when the Qwen-Drive planning expert ran. Physical units; heading wrapped to [-pi, pi).
+    std::vector<std::vector<std::vector<std::array<float, 3>>>> outputPlanningTrajectories;
 
     std::vector<rt::audioUtils::AudioData> outputAudios; //!< Generated audio data (Qwen3-Omni only)
 
