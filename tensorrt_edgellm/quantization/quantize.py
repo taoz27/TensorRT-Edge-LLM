@@ -53,6 +53,10 @@ from .qwen3_cp_loader import (has_code_predictor, is_qwen3_next_omni,
                               qwen3_next_cp_calibration_loop)
 from .qwen3_omni import (_copy_vocoder_dir, _load_omni_model,
                          is_omni_model_dir, quantize_and_export_omni)
+from .qwen_drive_loader import (is_qwen_drive_model,
+                                load_qwen_drive_calibration_model,
+                                load_qwen_drive_processor,
+                                postprocess_qwen_drive_checkpoint)
 
 
 def _text_calib_dataloader(tokenizer,
@@ -281,6 +285,12 @@ def _load_model(model_dir, dtype="fp16", device="cuda"):
         # _calibrate_multimodal for VLMs.
         model, tokenizer, processor = load_qwen3_asr_joint_for_calibration(
             model_dir, torch_dtype, device)
+    elif is_qwen_drive_model(model_dir):
+        # Qwen-Drive root declares model_type="qwen_drive" with the full
+        # Qwen3.5 VLM nested under vlm_config and ``vlm.``-prefixed keys;
+        # no released transformers registers it. Calibrate on a stock
+        # Qwen3.5 view and re-prefix the export back (see qwen_drive_loader).
+        model = load_qwen_drive_calibration_model(model_dir, dtype, device)
     else:
         if _is_nemotron_h_model(model_dir):
             from .nemotron_h_patch import apply as _apply_nemotron_h_patch
@@ -1235,7 +1245,13 @@ def quantize_and_export(
                 quant_cfg,
                 forward_loop=lambda m: _calibrate_multimodal(m, batches))
         elif (visual_quantization is not None
-              or _is_image_blind_calibration(model, quant_cfg)):
+              or _is_image_blind_calibration(model, quant_cfg)
+              or is_qwen_drive_model(model_dir)):
+            # Qwen-Drive: fp8/"max" is modality-blind by the stock rule above,
+            # but at runtime the backbone activations are dominated by image
+            # tokens (3x4-frame requests carry ~2.8k of ~3.2k prompt tokens),
+            # so text-only calibration under-scales the per-layer input
+            # quantizers. Force the multimodal pass.
             image_ds = resolve_dataset(image_dataset, "image")
             print(f"Image calibration dataset: {dataset_name(image_ds)}")
             # Multimodal calibration: feed (image, text) pairs through the
@@ -1243,8 +1259,14 @@ def quantize_and_export(
             if visual_quantization is None:
                 from .gemma4_patch import apply as _apply_gemma4_patch
                 _apply_gemma4_patch(model, _get_model_type(model_dir))
-            processor = AutoProcessor.from_pretrained(model_dir,
-                                                      trust_remote_code=True)
+            if is_qwen_drive_model(model_dir):
+                # AutoProcessor dispatches on the root model_type, which no
+                # released transformers registers, and the root ships no video
+                # preprocessor -- assemble the nested Qwen3.5 processor.
+                processor = load_qwen_drive_processor(model_dir)
+            else:
+                processor = AutoProcessor.from_pretrained(
+                    model_dir, trust_remote_code=True)
             mm_samples = min(num_samples, 128)
             batches = _multimodal_calib_dataloader(
                 processor,
@@ -1361,6 +1383,13 @@ def quantize_and_export(
     # safetensors -- the joint calibration model carries them as a submodule.
     if is_qwen3_asr_model(model_dir):
         postprocess_qwen3_asr_checkpoint(model_dir, output_dir)
+
+    # Qwen-Drive: re-prefix the vanilla-Qwen3.5-shaped export back into the
+    # root ``vlm.`` layout and restore the qwen_drive config.json (with the
+    # export's quantization_config merged at the top level) so
+    # tensorrt-edgellm-export keeps routing on the original root.
+    if is_qwen_drive_model(model_dir):
+        postprocess_qwen_drive_checkpoint(model_dir, output_dir)
 
     print(f"Saved to {output_dir} (total {time.time() - t0:.1f}s)")
     return output_dir

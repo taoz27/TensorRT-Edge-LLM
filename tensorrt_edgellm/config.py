@@ -2304,6 +2304,11 @@ def _normalize_module_name(name: str) -> str:
     """
     if name.startswith("model.language_model."):
         return name[len("model.language_model."):]
+    # Quantized qwen_drive checkpoints keep the root ``vlm.`` namespace; the
+    # Qwen3_5 text builder addresses linears in the same short-name space as
+    # vanilla Qwen3.5 exports.
+    if name.startswith("vlm.model.language_model."):
+        return name[len("vlm.model.language_model."):]
     if name.startswith("thinker.model."):
         return name[len("thinker.model."):]
     # Talker sub-LLM keys share the thinker short-name space after
