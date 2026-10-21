@@ -1299,6 +1299,10 @@ class Qwen3_5CausalLM(nn.Module):
     RECURRENT_STATE_DTYPE = torch.float32
     CONV_STATE_DTYPE = torch.float16
 
+    #: Exporters set this to True to expose the normed full-sequence hidden
+    #: states as an ONNX output next to ``logits`` (see ``CausalLM``).
+    emit_hidden_states: bool = False
+
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self.config = config

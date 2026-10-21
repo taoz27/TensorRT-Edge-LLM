@@ -1023,15 +1023,23 @@ def _export_llm(model_dir: str,
                 skip_softmax_scale_factor: "float | None" = None,
                 skip_softmax_calibration: "dict | None" = None,
                 skip_softmax_target_sparsity: "float | None" = None,
-                quantization_override: "str | None" = None) -> None:
+                quantization_override: "str | None" = None,
+                emit_hidden_states: bool = False) -> None:
     """Export LLM backbone via the standard tensorrt_edgellm pipeline.
 
     When ``tp_size > 1``, exports ``tp_size`` per-rank ONNX files named
     ``model_world{N}_rank{R}.onnx``.
     Each rank reloads the checkpoint fresh and shards weights to its
     slice on assignment.
+
+    ``emit_hidden_states`` adds the normed full-sequence hidden states as a
+    second ONNX output, for deployments whose later stages condition on them
+    rather than only on the logits. Checkpoints that ship a BEV perception
+    stack imply it.
     """
     os.makedirs(llm_out_dir, exist_ok=True)
+
+    emit_hidden_states = emit_hidden_states or _has_perception(model_type)
 
     key_remap = None
     if model_type == "alpamayo_r1":
@@ -1132,6 +1140,14 @@ def _export_llm(model_dir: str,
         except (OSError, ValueError, RuntimeError, ImportError) as exc:
             logger.exception("[LLM] Failed to load checkpoint")
             raise SystemExit(1) from exc
+
+        if emit_hidden_states:
+            # The switch is a CausalLM class attribute consumed by the ONNX
+            # export spec; a family that does not declare it cannot emit it.
+            if not hasattr(model, "emit_hidden_states"):
+                raise ValueError(
+                    f"model_type {model_type!r} cannot emit hidden_states")
+            model.emit_hidden_states = True
 
         # None keeps the config value; an explicit 0.0 disables skip-softmax
         # even when config.json carries a positive scale.
