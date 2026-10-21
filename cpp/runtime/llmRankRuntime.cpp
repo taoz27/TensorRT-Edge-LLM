@@ -154,6 +154,32 @@ void validateMtpTreeMetadataBindings(DeploymentConfig const& deployment, EngineE
                      "Use --specDraftTopK > 1, or rebuild without --tree-base.");
 }
 
+/*!
+ * \brief Gather the LLM image-token rows of one prompt, in the (camera, row, column) order the heads expect.
+ *
+ * The pads the vision preprocess expanded are exactly those rows and they are contiguous per camera, so a scan
+ * of the prompt ids reproduces the reference's `input_ids == image_token_id` selection.
+ */
+std::vector<int64_t> collectImageTokenRows(
+    std::vector<int32_t> const& promptIds, int32_t imageTokenId, int64_t rowOffset, int64_t expectedCount)
+{
+    std::vector<int64_t> positions;
+    positions.reserve(static_cast<size_t>(expectedCount));
+    for (size_t i = 0; i < promptIds.size(); ++i)
+    {
+        if (promptIds[i] == imageTokenId)
+        {
+            positions.push_back(rowOffset + static_cast<int64_t>(i));
+        }
+    }
+    if (static_cast<int64_t>(positions.size()) != expectedCount)
+    {
+        throw std::runtime_error("prompt has " + std::to_string(positions.size())
+            + " image tokens, the perception engines need " + std::to_string(expectedCount));
+    }
+    return positions;
+}
+
 } // namespace
 
 LLMRankRuntime::LLMRankRuntime(std::string const& engineDir, std::string const& multimodalEngineDir,
@@ -660,6 +686,29 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
             LOG_INFO("Failed to load Action runner from %s: %s", (multimodalEngineDir + "/action").c_str(), e.what());
         }
 
+        // The BEV perception engines live in their own directory; a deployment without them just never
+        // answers a perception request, but one that is present and fails to load is fatal.
+        {
+            std::string const perceptionDir = multimodalEngineDir + "/perception";
+            if (std::filesystem::exists(std::filesystem::path(perceptionDir) / "view_transform.engine"))
+            {
+                try
+                {
+                    mPerceptionRunner = std::make_unique<QwenDrivePerceptionRunner>(perceptionDir, stream);
+                }
+                catch (std::exception const& e)
+                {
+                    throw std::runtime_error("Failed to load the BEV perception runner from " + perceptionDir + ": "
+                        + std::string(e.what()));
+                }
+                LOG_INFO("Qwen-Drive BEV perception runner loaded from %s", perceptionDir.c_str());
+            }
+            else
+            {
+                LOG_DEBUG("No BEV perception engine at %s", perceptionDir.c_str());
+            }
+        }
+
         // Validate that the action engine's max KV cache capacity matches the LLM engine's.
         if (hasActionRunner())
         {
@@ -677,6 +726,9 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
     if (contextCacheConfig.enabled)
     {
         ELLM_CHECK(!hasActionRunner(), "Context reuse cannot be enabled with action runners.");
+        ELLM_CHECK(mPerceptionRunner == nullptr,
+            "Context reuse cannot be enabled with the BEV perception runner: perception reads the prompt rows of "
+            "a whole-prompt prefill.");
         ELLM_CHECK(!mSharedResources->cacheManagers.empty()
                 && mSharedResources->cacheManagers.size() == mSharedResources->kvPageTables.size()
                 && mSharedResources->cacheManagers.size() <= 2,
@@ -724,8 +776,10 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
     int64_t const qwenDriveContextMemorySize
         = mQwenDriveActionRunner ? mQwenDriveActionRunner->getRequiredContextMemorySize() : 0;
     int64_t const actionContextMemorySize = std::max(alpamayoContextMemorySize, qwenDriveContextMemorySize);
+    int64_t const perceptionContextMemorySize
+        = mPerceptionRunner ? mPerceptionRunner->getRequiredContextMemorySize() : 0;
     int64_t const sharedContextMemorySize = std::max({baseContextMemorySize, strategyContextMemorySize,
-        visionContextMemorySize, audioContextMemorySize, actionContextMemorySize});
+        visionContextMemorySize, audioContextMemorySize, actionContextMemorySize, perceptionContextMemorySize});
     mSharedExecContextMemory = rt::Tensor({sharedContextMemorySize}, rt::DeviceType::kGPU, nvinfer1::DataType::kUINT8,
         "LLMRankRuntime::mSharedExecContextMemory");
     mBaseExecutor->setContextMemory(mSharedExecContextMemory);
@@ -749,13 +803,18 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
     {
         mQwenDriveActionRunner->setContextMemory(mSharedExecContextMemory);
     }
+    if (mPerceptionRunner)
+    {
+        mPerceptionRunner->setContextMemory(mSharedExecContextMemory);
+    }
     LOG_INFO(
         "Setup shared execution context memory: %zu bytes (base requires: %zu, strategy requires: %zu, vision "
         "requires: "
-        "%zu, audio requires: %zu, action requires: %zu)",
+        "%zu, audio requires: %zu, action requires: %zu, perception requires: %zu)",
         static_cast<size_t>(sharedContextMemorySize), static_cast<size_t>(baseContextMemorySize),
         static_cast<size_t>(strategyContextMemorySize), static_cast<size_t>(visionContextMemorySize),
-        static_cast<size_t>(audioContextMemorySize), static_cast<size_t>(actionContextMemorySize));
+        static_cast<size_t>(audioContextMemorySize), static_cast<size_t>(actionContextMemorySize),
+        static_cast<size_t>(perceptionContextMemorySize));
 
     // Encoder embedding cache — content-addressed GPU cache for ViT/audio encoder outputs.
     if ((mVisionRunner || mAudioRunner) && contextCacheConfig.encoderEmbeddingCacheBudgetBytes > 0)
@@ -1914,6 +1973,7 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
     response.logprobs.clear();
     response.outputTrajectories.clear();
     response.outputPlanningTrajectories.clear();
+    response.outputPerception.clear();
     response.finishReasons.clear();
     response.inputTokenCounts.clear();
     response.specVerifyCounts.clear();
@@ -2371,6 +2431,15 @@ std::unique_ptr<LLMRankRuntime::SteppedGeneration> LLMRankRuntime::beginGenerati
         return nullptr;
     }
 
+    // The BEV perception heads read the prefill's own hidden states and patch grid, so they run here — the
+    // first decode step rewrites both buffers.
+    if (std::any_of(request.requests.begin(), request.requests.end(),
+            [](auto const& req) { return req.perceptionScene.has_value(); })
+        && !runPerceptionStage(*generation, request, generation->perceptionOutputs))
+    {
+        return nullptr;
+    }
+
     // Streaming consumers (e.g. the Qwen3-Omni Talker) run concurrently with
     // the base model's decode loop and read the prefill-time input embeddings
     // and engine hidden_states output. Copy both into `streamingPrefill`
@@ -2590,6 +2659,76 @@ bool LLMRankRuntime::finishGeneration(SteppedGeneration& generation, LLMGenerati
         }
     }
 
+    if (!generation.perceptionOutputs.empty())
+    {
+        ELLM_CHECK(generation.perceptionOutputs.size() == request.requests.size(),
+            "BEV perception output batch does not match the request batch");
+        response.outputPerception = std::move(generation.perceptionOutputs);
+    }
+
+    return true;
+}
+
+bool LLMRankRuntime::runPerceptionStage(SteppedGeneration const& generation, LLMGenerationRequest const& request,
+    std::vector<PerceptionOutput>& results) const
+{
+    auto const patchFeatures = mVisionRunner->getPatchFeatures();
+    if (!patchFeatures)
+    {
+        LOG_ERROR(
+            "BEV perception needs a visual engine that exposes the pre-merge patch grid; re-export and "
+            "rebuild the visual engine with the patch_features output.");
+        return false;
+    }
+    rt::Tensor const& hiddenStates = mPipelineIO->outputHiddenStates;
+    if (hiddenStates.isEmpty())
+    {
+        LOG_ERROR(
+            "BEV perception needs a base engine that exposes last-layer hidden states; re-export with the "
+            "perception stage enabled and rebuild the LLM engine.");
+        return false;
+    }
+    if (mDeployment.base.imageTokenId < 0)
+    {
+        LOG_ERROR("BEV perception requires image_token_id in the LLM config.");
+        return false;
+    }
+
+    int64_t const needed = mPerceptionRunner->getConfig().numImageTokens();
+    results.assign(request.requests.size(), PerceptionOutput{});
+    RaggedExecutionBatch const& batch = generation.context.raggedExecutionBatch;
+    for (size_t slot = 0; slot < request.requests.size(); ++slot)
+    {
+        auto const& scene = request.requests[slot].perceptionScene;
+        if (!scene)
+        {
+            continue;
+        }
+        if (slot >= batch.queryStartOffsets.size() || batch.pastLengths[slot] != 0)
+        {
+            LOG_ERROR("BEV perception requires a whole-prompt prefill for every requesting slot.");
+            return false;
+        }
+        std::vector<int64_t> positions;
+        try
+        {
+            positions = collectImageTokenRows(generation.context.rawBatchedInputIds[slot],
+                mDeployment.base.imageTokenId, batch.queryStartOffsets[slot], needed);
+            PerceptionOutput output;
+            if (!mPerceptionRunner->infer(
+                    scene->calibration, scene->datasetType, patchFeatures->get(), hiddenStates, positions, output))
+            {
+                LOG_ERROR("BEV perception failed for request slot %zu", slot);
+                return false;
+            }
+            results[slot] = std::move(output);
+        }
+        catch (std::exception const& e)
+        {
+            LOG_ERROR("BEV perception failed for request slot %zu: %s", slot, e.what());
+            return false;
+        }
+    }
     return true;
 }
 
@@ -2604,6 +2743,8 @@ bool LLMRankRuntime::validateRequestConfig(LLMGenerationRequest const& request)
         [](auto const& req) { return req.pastTrajectory.has_value(); });
     bool const hasPlanningRequest = std::any_of(request.requests.begin(), request.requests.end(),
         [](auto const& req) { return req.planningMode != PlanningMode::NONE; });
+    bool const hasPerceptionRequest = std::any_of(request.requests.begin(), request.requests.end(),
+        [](auto const& req) { return req.perceptionScene.has_value(); });
 
     if (activeBatchSize == 0)
     {
@@ -2747,6 +2888,18 @@ bool LLMRankRuntime::validateRequestConfig(LLMGenerationRequest const& request)
         LOG_ERROR(
             "Request asks for trajectory planning, but this runtime does not have the Qwen-Drive planning "
             "expert loaded.");
+        return false;
+    }
+    if (hasPerceptionRequest && !mPerceptionRunner)
+    {
+        LOG_ERROR(
+            "Request asks for BEV perception, but this runtime does not have the Qwen-Drive perception "
+            "engines loaded.");
+        return false;
+    }
+    if (hasPerceptionRequest && !mVisionRunner)
+    {
+        LOG_ERROR("BEV perception requires the vision runner: its pre-merge patch grid is a perception input.");
         return false;
     }
     if (mDeployment.base.useVisionBidirectionalAttention && request.saveSystemPromptKVCache)

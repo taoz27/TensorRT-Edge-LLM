@@ -575,6 +575,50 @@ void QwenDrivePerceptionRunner::stageTap(rt::Tensor const& tap, std::string cons
     {
         convertHalfToBfloat16(mirror.rawPointer(), elements);
     }
+    if (binding == kImgVitFeats)
+    {
+        unblockVisionTap(mirror);
+    }
+}
+
+void QwenDrivePerceptionRunner::unblockVisionTap(rt::Tensor& mirror)
+{
+    int32_t const gridH = mConfig.vitGridHeight;
+    int32_t const gridW = mConfig.vitGridWidth;
+    int32_t const merge = gridH / mConfig.llmGridHeight;
+    int32_t const blocksW = gridW / merge;
+    int64_t const dim = mirror.getTRTDims().d[3];
+    int64_t const rowsPerCamera = static_cast<int64_t>(gridH) * gridW;
+    int64_t const rows = static_cast<int64_t>(mConfig.numCameras) * rowsPerCamera;
+
+    if (mVitStage.getMemoryCapacity() < rows * dim * 2)
+    {
+        mVitStage = rt::Tensor(
+            {rows * dim}, rt::DeviceType::kCPU, nvinfer1::DataType::kHALF, "QwenDrivePerceptionRunner::mVitStage");
+    }
+    uint16_t const* source = static_cast<uint16_t const*>(mirror.rawPointer());
+    uint16_t* destination = static_cast<uint16_t*>(mVitStage.rawPointer());
+    for (int32_t cam = 0; cam < mConfig.numCameras; ++cam)
+    {
+        uint16_t const* camSource = source + cam * rowsPerCamera * dim;
+        uint16_t* camDestination = destination + cam * rowsPerCamera * dim;
+        for (int32_t blockH = 0; blockH < gridH / merge; ++blockH)
+        {
+            for (int32_t blockW = 0; blockW < blocksW; ++blockW)
+            {
+                for (int32_t i = 0; i < merge; ++i)
+                {
+                    for (int32_t j = 0; j < merge; ++j)
+                    {
+                        int64_t const from = (static_cast<int64_t>(blockH * blocksW + blockW) * merge + i) * merge + j;
+                        int64_t const to = (blockH * merge + i) * gridW + blockW * merge + j;
+                        std::memcpy(camDestination + to * dim, camSource + from * dim, static_cast<size_t>(dim * 2));
+                    }
+                }
+            }
+        }
+    }
+    std::memcpy(mirror.rawPointer(), mVitStage.rawPointer(), static_cast<size_t>(rows * dim * 2));
 }
 
 void QwenDrivePerceptionRunner::prepareInputs(perception::CameraCalibration const& calibration,

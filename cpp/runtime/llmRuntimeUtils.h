@@ -19,6 +19,8 @@
 
 #include "action/alpamayo1RunnerUtils.h"
 #include "common/tensor.h"
+#include "multimodal/perception/perceptionGeometry.h"
+#include "multimodal/perception/perceptionTypes.h"
 #include "runtime/audioUtils.h"
 #include "runtime/imageUtils.h"
 #include "runtime/state/contextCache/contextCacheConfig.h"
@@ -203,6 +205,18 @@ enum class PlanningMode
     REASONING //!< Let the model reason, extend the cache with the turn ending, then plan.
 };
 
+/*! \brief One BEV perception frame: the rig calibration the heads sample from.
+
+    Like \ref PlanningScene, this is request-local post-prefill conditioning: the prompt itself is unchanged,
+    so two requests that differ only here may still share a forward pass and the field is not listed in
+    scheduler/batchCompatibility.cpp.
+ */
+struct PerceptionScene
+{
+    perception::CameraCalibration calibration; //!< Camera projections and the lidar-to-ego transform of the rig.
+    std::string datasetType{"nuplan"};         //!< Occupancy window: "nuplan" or "nuscenes".
+};
+
 /*! \brief LLM Generation Request structure
  */
 enum class SpecProposalSampling : uint8_t
@@ -242,6 +256,8 @@ struct LLMGenerationRequest
         std::optional<PlanningScene>
             planningScene; //!< Optional driving-scene conditioning for the Qwen-Drive planning expert
         PlanningMode planningMode{PlanningMode::NONE}; //!< Trajectory-request mode (Qwen-Drive; NONE for plain text)
+        //! Optional BEV perception request (Qwen-Drive): its presence runs the perception heads on the prompt.
+        std::optional<PerceptionScene> perceptionScene;
 
         //! Stop strings; generation halts on the earliest match and trims it from output.
         std::vector<std::string> stopStrings;
@@ -344,6 +360,9 @@ struct LLMGenerationResponse
     //!< Qwen-Drive planning trajectories: [request][noise sample][waypoint] of (x, y, heading), populated
     //!< when the Qwen-Drive planning expert ran. Physical units; heading wrapped to [-pi, pi).
     std::vector<std::vector<std::vector<std::array<float, 3>>>> outputPlanningTrajectories;
+
+    //! Qwen-Drive BEV perception, one entry per batch slot; slots without a perception scene stay empty.
+    std::vector<PerceptionOutput> outputPerception;
 
     std::vector<rt::audioUtils::AudioData> outputAudios; //!< Generated audio data (Qwen3-Omni only)
 

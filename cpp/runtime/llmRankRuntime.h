@@ -23,6 +23,7 @@
 #include "common/hashUtils.h"
 #include "common/tensor.h"
 #include "multimodal/common/multimodalRunner.h"
+#include "multimodal/perception/qwenDrivePerceptionRunner.h"
 #include "profiling/metrics.h"
 #include "profiling/timer.h"
 #include "runtime/config/deploymentConfig.h"
@@ -369,6 +370,8 @@ public:
         std::optional<StreamChannelFinalizer> streamFinalizer;
         bool enableSpecDecode{false};
         bool hasActionRequest{false};
+        //! Decoded BEV perception, one entry per request slot; only slots with a perception scene are filled.
+        std::vector<PerceptionOutput> perceptionOutputs;
 
         ManagedKVCacheRequest* managedRequest() noexcept
         {
@@ -566,6 +569,19 @@ private:
         return mActionRunner != nullptr || mQwenDriveActionRunner != nullptr;
     }
 
+    /*!
+     * \brief Run the Qwen-Drive BEV perception heads on the slots of \p request that carry a perception scene.
+     * \param generation the in-flight request, whose ragged prefill batch supplies the hidden-state row offsets
+     * \param results output slot-per-request, filled for every requesting slot
+     * \return false when a tap, a calibration or an engine run disagrees with the deployment.
+     *
+     * Must be called between the founding prefill and the first decode step: it reads the prompt rows of
+     * `PipelineIO::outputHiddenStates` and the vision runner's patch features, and both are overwritten by
+     * decoding. Only whole-prompt prefills are supported, so a requesting slot must have no past KV length.
+     */
+    bool runPerceptionStage(SteppedGeneration const& generation, LLMGenerationRequest const& request,
+        std::vector<PerceptionOutput>& results) const;
+
     std::atomic<bool> mHandleRequestInProgress{false}; //!< Defensive overlap gate, not a thread-safety contract.
 
     //! Broadcast a sampled int32 token buffer when a parallel request supplies a callback.
@@ -620,6 +636,8 @@ private:
     std::unique_ptr<QwenDriveActionRunner> mQwenDriveActionRunner{
         nullptr}; //!< Qwen-Drive planning expert runner (optional)
     std::unique_ptr<ActionKvBatchCollector> mActionKvBatchCollector;
+    //! Qwen-Drive BEV perception engines, loaded from `<multimodalEngineDir>/perception` when present.
+    std::unique_ptr<QwenDrivePerceptionRunner> mPerceptionRunner{nullptr};
     tokenizer::Tokenizer* mTokenizer{nullptr};                 //!< Shared tokenizer owned by RuntimeCoordinator
     chat_template::ChatTemplate const* mChatTemplate{nullptr}; //!< Shared renderer owned by RuntimeCoordinator
 

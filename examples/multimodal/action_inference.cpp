@@ -57,7 +57,8 @@ enum ActionInferenceOptionId : int
     MAX_GENERATE_LENGTH = 911,
     NOISE_SEED = 912,
     CHECKPOINT_DIR = 913,
-    NOISE_DUMP_PATH = 914
+    NOISE_DUMP_PATH = 914,
+    PERCEPTION_DUMP_DIR = 915
 };
 
 struct ActionInferenceArgs
@@ -79,6 +80,8 @@ struct ActionInferenceArgs
     int64_t maxGenerateLength{-1}; // -1 means use value from input file
     int32_t noiseSeed{5};
     std::string noiseDumpPath{""};
+    //! \brief Directory for the raw BEV perception lattices (occupancy / map), which are too large for JSON.
+    std::string perceptionDumpDir{""};
 };
 
 void printUsage(char const* programName)
@@ -111,6 +114,7 @@ void printUsage(char const* programName)
     std::cerr << "  --noiseSeed               Random seed for action diffusion initial noise trajectory (default: 5)"
               << std::endl;
     std::cerr << "  --noiseDumpPath           Binary file to append the Qwen-Drive planner noise draws to" << std::endl;
+    std::cerr << "  --perceptionDumpDir       Directory for the raw BEV perception occupancy/map lattices" << std::endl;
 }
 
 bool parseActionInferenceArgs(
@@ -130,7 +134,8 @@ bool parseActionInferenceArgs(
         {"batchSize", required_argument, 0, ActionInferenceOptionId::BATCH_SIZE},
         {"maxGenerateLength", required_argument, 0, ActionInferenceOptionId::MAX_GENERATE_LENGTH},
         {"noiseSeed", required_argument, 0, ActionInferenceOptionId::NOISE_SEED},
-        {"noiseDumpPath", required_argument, 0, ActionInferenceOptionId::NOISE_DUMP_PATH}, {0, 0, 0, 0}};
+        {"noiseDumpPath", required_argument, 0, ActionInferenceOptionId::NOISE_DUMP_PATH},
+        {"perceptionDumpDir", required_argument, 0, ActionInferenceOptionId::PERCEPTION_DUMP_DIR}, {0, 0, 0, 0}};
 
     int opt;
     while ((opt = getopt_long(argc, argv, "", inferenceOptions, nullptr)) != -1)
@@ -163,6 +168,7 @@ bool parseActionInferenceArgs(
             }
             break;
         case ActionInferenceOptionId::DUMP_OUTPUT: args.dumpOutput = true; break;
+        case ActionInferenceOptionId::PERCEPTION_DUMP_DIR: args.perceptionDumpDir = optarg; break;
         case ActionInferenceOptionId::BATCH_SIZE:
             try
             {
@@ -267,6 +273,52 @@ bool parseActionInferenceArgs(
     }
 
     return true;
+}
+
+/*!
+ * \brief Parse the optional per-request `perception` block into a BEV perception scene.
+ *
+ * Layout of the block, mirroring what the perception engines sample from:
+ *
+ *     "perception": {
+ *         "dataset_type": "nuplan",                     // or "nuscenes"
+ *         "lidar2img": [ [ [4 floats] x4 ] x num_cams ], // row-major 4x4 per camera
+ *         "lidar2ego": [ [4 floats] x4 ],                // row-major, shared by the whole rig
+ *         "image_size": [512, 896]                       // [height, width] the intrinsics were taken at
+ *     }
+ */
+rt::PerceptionScene parsePerceptionScene(Json const& perceptionJson)
+{
+    auto const readMatrix = [](Json const& matrix, std::vector<float>& out, std::string const& field) {
+        check::check(
+            matrix.is_array() && matrix.size() == 4, format::fmtstr("'%s' must be a 4x4 matrix", field.c_str()));
+        for (auto const& row : matrix)
+        {
+            check::check(row.is_array() && row.size() == 4, format::fmtstr("'%s' must be a 4x4 matrix", field.c_str()));
+            for (auto const& value : row)
+            {
+                out.push_back(value.get<float>());
+            }
+        }
+    };
+
+    rt::PerceptionScene scene;
+    scene.datasetType = perceptionJson.value("dataset_type", std::string{"nuplan"});
+    check::check(perceptionJson.contains("lidar2img") && perceptionJson["lidar2img"].is_array()
+            && !perceptionJson["lidar2img"].empty(),
+        "perception block requires a non-empty 'lidar2img' array");
+    for (auto const& camera : perceptionJson["lidar2img"])
+    {
+        readMatrix(camera, scene.calibration.lidar2Img, "lidar2img");
+    }
+    check::check(perceptionJson.contains("lidar2ego"), "perception block requires 'lidar2ego'");
+    readMatrix(perceptionJson["lidar2ego"], scene.calibration.lidar2Ego, "lidar2ego");
+    check::check(perceptionJson.contains("image_size") && perceptionJson["image_size"].is_array()
+            && perceptionJson["image_size"].size() == 2,
+        "perception field 'image_size' must be a [height, width] array");
+    scene.calibration.imageHeight = perceptionJson["image_size"][0].get<int64_t>();
+    scene.calibration.imageWidth = perceptionJson["image_size"][1].get<int64_t>();
+    return scene;
 }
 
 std::pair<std::unordered_map<std::string, std::string>, std::vector<rt::LLMGenerationRequest>> parseInputFile(
@@ -431,6 +483,13 @@ std::pair<std::unordered_map<std::string, std::string>, std::vector<rt::LLMGener
                             format::fmtstr("planning_mode must be 'none', 'direct', or 'reasoning', but got: %s",
                                 planningModeStr.c_str()));
                     }
+                }
+
+                // Optional BEV perception request; its presence runs the perception heads on this prompt.
+                std::optional<rt::PerceptionScene> requestPerceptionScene;
+                if (requestItem.contains("perception") && !requestItem["perception"].is_null())
+                {
+                    requestPerceptionScene = parsePerceptionScene(requestItem["perception"]);
                 }
 
                 // Enforce message count limits
@@ -613,6 +672,7 @@ std::pair<std::unordered_map<std::string, std::string>, std::vector<rt::LLMGener
                 request.pastTrajectory = std::move(requestPastTrajectory);
                 request.planningScene = std::move(requestPlanningScene);
                 request.planningMode = planningMode;
+                request.perceptionScene = std::move(requestPerceptionScene);
                 batchRequest.requests.push_back(std::move(request));
             }
 
@@ -875,6 +935,40 @@ int main(int argc, char* argv[])
                     planningJson.push_back(std::move(sampleJson));
                 }
                 responseJson["output_planning_trajectory"] = std::move(planningJson);
+            }
+            // Qwen-Drive BEV perception: boxes go to JSON, the occupancy and map lattices are class-index
+            // images of a few hundred kilobytes each, so they are written raw when a dump directory is given.
+            if (batchIdx < response.outputPerception.size() && batchIdx < request.requests.size()
+                && request.requests[batchIdx].perceptionScene)
+            {
+                auto const& perception = response.outputPerception[batchIdx];
+                nlohmann::json detJson = nlohmann::json::array();
+                for (auto const& det : perception.detections)
+                {
+                    detJson.push_back(
+                        nlohmann::json{{"box", nlohmann::json(det.box)}, {"score", det.score}, {"label", det.label}});
+                }
+                nlohmann::json perceptionJson;
+                perceptionJson["detections"] = std::move(detJson);
+                perceptionJson["occupancy_size"] = perception.occupancy.size();
+                perceptionJson["semantic_map_size"] = perception.semanticMap.size();
+                perceptionJson["map_height"] = perception.mapHeight;
+                perceptionJson["map_width"] = perception.mapWidth;
+                if (!args.perceptionDumpDir.empty())
+                {
+                    std::filesystem::create_directories(args.perceptionDumpDir);
+                    auto const writeLattice = [&](std::string const& suffix, std::vector<uint8_t> const& values) {
+                        std::ofstream out(
+                            std::filesystem::path(args.perceptionDumpDir) / ("req" + std::to_string(batchIdx) + suffix),
+                            std::ios::binary);
+                        check::check(static_cast<bool>(out), "Failed to open the BEV perception dump file for writing");
+                        out.write(
+                            reinterpret_cast<char const*>(values.data()), static_cast<std::streamsize>(values.size()));
+                    };
+                    writeLattice("_occ.bin", perception.occupancy);
+                    writeLattice("_map.bin", perception.semanticMap);
+                }
+                responseJson["output_perception"] = std::move(perceptionJson);
             }
             outputData["responses"].push_back(responseJson);
         }

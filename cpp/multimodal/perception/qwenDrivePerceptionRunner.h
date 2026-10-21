@@ -20,6 +20,7 @@
 #include "common/tensor.h"
 #include "common/trtUtils.h"
 #include "multimodal/perception/perceptionGeometry.h"
+#include "multimodal/perception/perceptionTypes.h"
 
 #include <NvInfer.h>
 #include <array>
@@ -70,31 +71,6 @@ struct QwenDrivePerceptionConfig
 };
 
 /*!
- * \brief One decoded detection, transformed into the lidar frame the checkpoint was trained in.
- */
-struct PerceptionDetection
-{
-    //! \brief {x, y, z, w, l, h, yaw, vx, vy} with z at the box bottom face.
-    std::array<float, 9> box{};
-    float score{0.0F};
-    int32_t label{0};
-};
-
-/*!
- * \brief The three perception heads decoded for one frame.
- */
-struct PerceptionOutput
-{
-    std::vector<PerceptionDetection> detections;
-    //! \brief (bevH, bevW, occPillarH) occupancy class per voxel.
-    std::vector<uint8_t> occupancy;
-    //! \brief (mapHeight, mapWidth) map class per cell.
-    std::vector<uint8_t> semanticMap;
-    int32_t mapHeight{0};
-    int32_t mapWidth{0};
-};
-
-/*!
  * \brief Qwen-Drive BEV perception: the view-transform and heads engines plus host-side geometry and decoding.
  *
  * Both engines are fully static, so a frame only changes binding contents: the camera calibration goes
@@ -134,8 +110,8 @@ public:
      *
      * \param calibration Per-frame camera calibration; the camera count must match the engines.
      * \param datasetType "nuplan" or "nuscenes", selecting the occupancy resampling window.
-     * \param patchFeatures GPU `[numCameras * vitGridHeight * vitGridWidth, vitDim]` visual patch tap, in
-     *        (camera, row, column) order.
+     * \param patchFeatures GPU `[numCameras * vitGridHeight * vitGridWidth, vitDim]` visual patch tap, in the
+     *        vision engine's merge-block row order.
      * \param hiddenStates GPU `[rows, hiddenSize]` LLM output, of which the image-token rows are read.
      * \param imageTokenPositions Row indices in \p hiddenStates of the image tokens, in (camera, row, column)
      *        order of the merged grid; must be \ref QwenDrivePerceptionConfig::numImageTokens entries.
@@ -189,6 +165,14 @@ private:
     void stageTap(rt::Tensor const& tap, std::string const& binding);
 
     /*!
+     * \brief Rewrite the visual patch mirror from the ViT's merge-block row order to (row, column) raster order.
+     *
+     * The vision engine returns patches grouped as the merge blocks the LLM consumes, while the view transform
+     * was exported against the reference tap, which is a plain per-camera grid.
+     */
+    void unblockVisionTap(rt::Tensor& mirror);
+
+    /*!
      * \brief Fill every host binding from one frame's calibration and feature taps.
      * \throw std::runtime_error when the calibration or a tap disagrees with the engine contract.
      */
@@ -220,6 +204,8 @@ private:
 
     //! \brief fp16 hidden-state window covering the image tokens of the current prompt.
     rt::Tensor mHiddenStage;
+    //! \brief Scratch holding the visual tap while its rows are rewritten to raster order.
+    rt::Tensor mVitStage;
 };
 
 } // namespace rt
