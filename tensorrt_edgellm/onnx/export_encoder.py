@@ -308,6 +308,7 @@ def export_visual_onnx(
     model_type: str,
     model_config: "ModelConfig",
     dtype: torch.dtype = torch.float16,
+    emit_patch_features: bool = False,
 ) -> None:
     """Export a from-scratch visual encoder to ONNX.
 
@@ -323,6 +324,10 @@ def export_visual_onnx(
                       ``make_linear``; an FP16 checkpoint produces
                       ``FP16Linear`` everywhere.
         dtype:        Weight dtype (default ``float16``).
+        emit_patch_features:
+                      Expose the pre-merge ViT patch grid (``merger.norm``
+                      output) as a second graph output for stages that cannot
+                      use the merged embedding.
     """
     device = "cpu"
     if model_type not in _VISUAL_REGISTRY:
@@ -346,6 +351,11 @@ def export_visual_onnx(
                                        dtype=dtype)
     visual_model = visual_model.to(device)
     visual_model.eval()
+    if emit_patch_features:
+        if not hasattr(visual_model, "emit_patch_features"):
+            raise ValueError(
+                f"visual family {family!r} has no pre-merge patch output")
+        visual_model.emit_patch_features = True
 
     # Surface FP8 MHA scales onto attention modules so dynamo sees them as
     # Python-float constants. No-op when FP8 MHA is not enabled.

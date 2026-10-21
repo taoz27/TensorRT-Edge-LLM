@@ -33,6 +33,8 @@ public:
 
     std::vector<std::reference_wrapper<rt::Tensor>> getDeepstackFeatures() override;
 
+    std::optional<std::reference_wrapper<rt::Tensor>> getPatchFeatures() override;
+
 protected:
     bool validateExtraConfig(nlohmann::json const& jsonConfig) override;
     bool allocateExtraBuffers(int64_t maxImageTokens) override;
@@ -59,6 +61,9 @@ protected:
     rt::Tensor mFastPosEmbIdx{};                  //!< Fast position embeddings index tensor
     rt::Tensor mFastPosEmbWeight{};               //!< Fast position embeddings weight tensor
     std::vector<rt::Tensor> mDeepstackFeatures{}; //!< Deepstack features tensors (empty for Qwen3.5)
+    //! Vision hidden size of the pre-merge patch grid, 0 when the engine lacks the output.
+    int64_t mPatchFeatureSize{0};
+    rt::Tensor mPatchFeatures{}; //!< Pre-merge ViT patch grid, bound when mPatchFeatureSize != 0
 };
 
 } // namespace rt

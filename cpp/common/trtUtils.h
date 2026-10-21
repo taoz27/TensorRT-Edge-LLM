@@ -181,6 +181,9 @@ bool dimsEqual(nvinfer1::Dims const& lhs, nvinfer1::Dims const& rhs) noexcept;
 //! Return true when @p tensorName exists in the engine I/O list and is an input.
 bool isEngineInput(nvinfer1::ICudaEngine const& engine, std::string const& tensorName) noexcept;
 
+//! Return true when @p tensorName exists in the engine I/O list and is an output.
+bool isEngineOutput(nvinfer1::ICudaEngine const& engine, std::string const& tensorName) noexcept;
+
 //! Print the engine information for a specific profile index.
 std::string printEngineInfo(nvinfer1::ICudaEngine const* engine, int32_t profileIndex) noexcept;
 

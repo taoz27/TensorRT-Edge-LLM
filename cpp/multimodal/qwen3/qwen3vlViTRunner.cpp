@@ -18,11 +18,14 @@
 #include "multimodal/qwen3/qwen3vlViTRunner.h"
 #include "common/bindingNames.h"
 #include "common/checkMacros.h"
+#include "common/trtUtils.h"
 #include "kernels/preprocessKernels/imageUtilKernels.h"
 #include "multimodal/common/imageUtils.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <optional>
 #include <string>
 
 namespace trt_edgellm
@@ -62,6 +65,18 @@ bool Qwen3VLViTRunner::allocateExtraBuffers(int64_t maxImageTokens)
         setTensorAddressStatus
             &= mVisualContext->setTensorAddress(deepstackFeatureName.c_str(), mDeepstackFeatures.back().rawPointer());
     }
+
+    // The pre-merge patch grid is an optional engine output: only exports whose deployment feeds per-patch
+    // features to a later stage (Qwen-Drive BEV perception) carry it. It is indexed by ViT patches, so it
+    // holds maxHW rows rather than the merged maxImageTokens rows of the embedding output.
+    if (isEngineOutput(*mVisualEngine, binding_names::kPatchFeatures))
+    {
+        mPatchFeatureSize = mVisualEngine->getTensorShape(binding_names::kPatchFeatures).d[1];
+        mPatchFeatures = rt::Tensor({mConfig.maxHW, mPatchFeatureSize}, rt::DeviceType::kGPU, nvinfer1::DataType::kHALF,
+            binding_names::kPatchFeatures);
+        setTensorAddressStatus
+            &= mVisualContext->setTensorAddress(binding_names::kPatchFeatures, mPatchFeatures.rawPointer());
+    }
     return setTensorAddressStatus;
 }
 
@@ -81,6 +96,10 @@ void Qwen3VLViTRunner::buildExtraInputs(
     for (int64_t i = 0; i < mNumDeepstackFeatures; ++i)
     {
         check::check(mDeepstackFeatures[i].reshape({totalImageTokens, mConfig.outHiddenSize}), "Tensor reshape failed");
+    }
+    if (mPatchFeatureSize != 0)
+    {
+        check::check(mPatchFeatures.reshape({totalSeqLength, mPatchFeatureSize}), "Tensor reshape failed");
     }
 }
 
@@ -159,6 +178,15 @@ std::vector<std::reference_wrapper<rt::Tensor>> Qwen3VLViTRunner::getDeepstackFe
         refs.emplace_back(std::ref(tensor));
     }
     return refs;
+}
+
+std::optional<std::reference_wrapper<rt::Tensor>> Qwen3VLViTRunner::getPatchFeatures()
+{
+    if (mPatchFeatureSize == 0)
+    {
+        return std::nullopt;
+    }
+    return std::ref(mPatchFeatures);
 }
 
 void Qwen3VLViTRunner::textPreprocess(rt::LLMGenerationRequest const& request,

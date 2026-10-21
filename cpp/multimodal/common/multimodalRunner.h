@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -156,6 +157,11 @@ public:
     //! @brief Get deepstack features for Qwen3-VL models
     //! @return Writable raw features before embedding lookup; empty when the model has no deepstack
     virtual std::vector<std::reference_wrapper<rt::Tensor>> getDeepstackFeatures();
+
+    //! @brief Get the pre-merge ViT patch grid written by the visual encoder
+    //! @return Tensor holding [numPatches, visionHiddenSize] bound to the engine output, or nullopt when
+    //!         the visual engine has no such output
+    virtual std::optional<std::reference_wrapper<rt::Tensor>> getPatchFeatures();
 
     /*!
      * @brief Validate and fill configuration from file

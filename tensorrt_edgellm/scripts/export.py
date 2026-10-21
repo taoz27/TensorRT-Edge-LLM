@@ -1970,9 +1970,14 @@ def _tower_model_config(model_config: "ModelConfig", weights: dict,
     return dataclasses.replace(model_config, quant=QuantConfig())
 
 
-def _export_visual(model_dir: str, visual_out_dir: str, weights: dict,
-                   config: dict, model_type: str, dtype: "torch.dtype",
-                   model_config: "ModelConfig") -> None:
+def _export_visual(model_dir: str,
+                   visual_out_dir: str,
+                   weights: dict,
+                   config: dict,
+                   model_type: str,
+                   dtype: "torch.dtype",
+                   model_config: "ModelConfig",
+                   emit_patch_features: bool = False) -> None:
     """Export visual encoder via from-scratch tensorrt_edgellm pipeline.
 
     For Qwen3-Omni-specific checkpoint-key translation (``thinker.visual.*``
@@ -2002,6 +2007,7 @@ def _export_visual(model_dir: str, visual_out_dir: str, weights: dict,
             model_type=model_type,
             dtype=dtype,
             model_config=model_config,
+            emit_patch_features=emit_patch_features,
         )
     except (OSError, ValueError, RuntimeError) as exc:
         logger.exception("[Visual] ONNX export failed")
@@ -2329,13 +2335,16 @@ def _export_qwen_drive_visual(model_dir: str, visual_out_dir: str,
         for k, v in weights.items()
     }
 
+    # The BEV perception stage reads the pre-merge ViT patch grid, so the visual
+    # engine has to expose it next to the merged embeddings.
     _export_visual(model_dir,
                    visual_out_dir,
                    vis_weights,
                    vis_config,
                    "qwen_drive",
                    dtype,
-                   model_config=model_config)
+                   model_config=model_config,
+                   emit_patch_features=True)
 
 
 def _export_audio(model_dir: str,

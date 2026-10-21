@@ -418,17 +418,34 @@ bool dimsEqual(nvinfer1::Dims const& lhs, nvinfer1::Dims const& rhs) noexcept
     return true;
 }
 
-bool isEngineInput(nvinfer1::ICudaEngine const& engine, std::string const& tensorName) noexcept
+namespace
+{
+//! @brief Look up @p tensorName in the engine I/O list and report whether it has the given mode.
+//!        Reading the mode through the I/O list keeps a missing name silent, unlike
+//!        getTensorIOMode() which raises a TensorRT error for unknown tensors.
+bool isEngineTensorOfMode(
+    nvinfer1::ICudaEngine const& engine, std::string const& tensorName, nvinfer1::TensorIOMode mode)
 {
     for (int32_t i = 0; i < engine.getNbIOTensors(); ++i)
     {
         char const* const bindingName = engine.getIOTensorName(i);
         if (std::string_view{bindingName} == tensorName)
         {
-            return engine.getTensorIOMode(bindingName) == nvinfer1::TensorIOMode::kINPUT;
+            return engine.getTensorIOMode(bindingName) == mode;
         }
     }
     return false;
+}
+} // namespace
+
+bool isEngineInput(nvinfer1::ICudaEngine const& engine, std::string const& tensorName) noexcept
+{
+    return isEngineTensorOfMode(engine, tensorName, nvinfer1::TensorIOMode::kINPUT);
+}
+
+bool isEngineOutput(nvinfer1::ICudaEngine const& engine, std::string const& tensorName) noexcept
+{
+    return isEngineTensorOfMode(engine, tensorName, nvinfer1::TensorIOMode::kOUTPUT);
 }
 
 std::string printEngineInfo(nvinfer1::ICudaEngine const* engine, int32_t profileIndex) noexcept

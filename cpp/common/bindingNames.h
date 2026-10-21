@@ -653,6 +653,15 @@ inline constexpr char const* kFastPosEmbWeight = "fast_pos_embed_weight";
 inline constexpr char const* kDeepstackFeaturesTemplate = "deepstack_features";
 
 /*!
+ * @brief Pre-merge ViT patch features tensor (visual encoder output)
+ *
+ * Present only when the visual export taps the ViT grid before the spatial merge, i.e. for deployments
+ * whose downstream stages consume per-patch features instead of the merged embeddings.
+ * Shape: [num_patches, vision_hidden_size] (FLOAT16), where num_patches == mergeSize^2 * merged image tokens.
+ */
+inline constexpr char const* kPatchFeatures = "patch_features";
+
+/*!
  * @brief Deepstack embeddings tensor template for Qwen3-VL text model (LLM input)
  *
  * Template: "deepstack_embeds_{layer_idx}" where layer_idx is 0, 1, or 2

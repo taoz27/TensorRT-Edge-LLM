@@ -379,6 +379,10 @@ class Qwen3VLVisualModel(nn.Module):
         intermediate_size: int = config["intermediate_size"]
         self.deepstack_visual_indexes: List[int] = list(
             config.get("deepstack_visual_indexes", []))
+        # Extra graph output carrying the merger LayerNorm input, i.e. the ViT
+        # patch grid before the spatial merge.  Set by exporters whose deployment
+        # consumes pre-merge features (Qwen-Drive BEV perception).
+        self.emit_patch_features: bool = False
         self.num_grid_per_side: int = int(num_position_embeddings**0.5)
         self.rotary_pos_emb_dim = self.head_dim // 2
 
@@ -504,7 +508,8 @@ class Qwen3VLVisualModel(nn.Module):
         fast_pos_embed_weight: torch.Tensor,  # [4, T] float16
         max_seqlen_carrier: Optional[torch.Tensor] = None,
         kv_lengths: Optional[torch.Tensor] = None,
-    ) -> Union[torch.Tensor, Tuple[torch.Tensor, List[torch.Tensor]]]:
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, List[torch.Tensor]], Tuple[
+            torch.Tensor, torch.Tensor]]:
         hidden_states = self.patch_embed(hidden_states)
 
         # Apply positional embedding via pre-computed bilinear indices/weights.
@@ -532,11 +537,15 @@ class Qwen3VLVisualModel(nn.Module):
                 deepstack_features.append(
                     self.deepstack_merger_list[ds_idx](hidden_states))
 
+        patch_features = (self.merger.norm(hidden_states)
+                          if self.emit_patch_features else None)
         hidden_states = self.merger(hidden_states)
 
-        if not self.deepstack_visual_indexes:
-            return hidden_states
-        return hidden_states, deepstack_features
+        if self.deepstack_visual_indexes:
+            return hidden_states, deepstack_features
+        if self.emit_patch_features:
+            return hidden_states, patch_features
+        return hidden_states
 
     def get_onnx_export_args(self, config: dict, device: str):
         """Return (dynamo_inputs, onnx_input_names, output_names, dynamic_shapes) for ONNX export."""
@@ -581,7 +590,7 @@ class Qwen3VLVisualModel(nn.Module):
         output_names = (["output"] + [
             f"deepstack_features_{i}"
             for i in range(len(self.deepstack_visual_indexes))
-        ])
+        ] + (["patch_features"] if self.emit_patch_features else []))
         T = torch.export.Dim("total_tokens")
         dynamic_shapes = {
             "hidden_states": {
