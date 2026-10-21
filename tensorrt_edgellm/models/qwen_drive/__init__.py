@@ -12,8 +12,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Qwen-Drive planning expert: clean-endpoint flow-matching trajectory head."""
+"""Qwen-Drive expert heads: planning trajectory and BEV perception."""
+from .modeling_qwen_drive_perception import (PerceptionHeadsEngine,
+                                             PerceptionViewTransformEngine,
+                                             QwenDrivePerception,
+                                             build_geometry_inputs,
+                                             build_qwen_drive_perception,
+                                             build_voxel_index_inputs)
 from .modeling_qwen_drive_planner import (QwenDrivePlanner,
                                           build_qwen_drive_planner)
 
-__all__ = ["QwenDrivePlanner", "build_qwen_drive_planner"]
+__all__ = [
+    "PerceptionHeadsEngine",
+    "PerceptionViewTransformEngine",
+    "QwenDrivePerception",
+    "QwenDrivePlanner",
+    "build_geometry_inputs",
+    "build_qwen_drive_perception",
+    "build_qwen_drive_planner",
+    "build_voxel_index_inputs",
+]

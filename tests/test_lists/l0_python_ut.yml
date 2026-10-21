@@ -336,3 +336,7 @@ tests:
   - tests/python-unittests/test_qwen_drive_planner_comparator.py::test_every_entry_must_clear_the_heading_ceiling
   - tests/python-unittests/test_qwen_drive_planner_comparator.py::test_non_finite_entries_fail
   - tests/python-unittests/test_qwen_drive_planner_comparator.py::test_shape_mismatch_fails
+
+  # Qwen-Drive BEV perception geometry and modeling contracts
+  - tests/python-unittests/test_qwen_drive_perception_geometry.py
+  - tests/python-unittests/test_qwen_drive_perception_modeling.py

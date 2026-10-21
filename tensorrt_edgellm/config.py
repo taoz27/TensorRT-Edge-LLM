@@ -423,6 +423,146 @@ class PlannerConfig:
 
 
 @dataclass
+class PerceptionConfig:
+    """BEV perception head hyper-parameters for Qwen-Drive models.
+
+    Used only for the perception (BEV) ONNX export and its sidecar
+    ``config.json``. Field values mirror the official
+    ``QwenDrivePerceptionConfig``, plus the export-time shape constants the
+    static graph needs: camera count and the SpatialCrossAttention slot
+    capacity.
+    """
+
+    model_type: str = "qwen_drive_perception"
+    # --- widths ---
+    llm_dim: int = 2560
+    vit_dim: int = 1024
+    embed_dim: int = 256
+    ffn_channels: int = 512
+    num_heads: int = 8
+    # --- BEV and occupancy grid ---
+    bev_h: int = 200
+    bev_w: int = 200
+    occ_pillar_h: int = 16
+    occ_dim: int = 32
+    num_query: int = 900
+    code_size: int = 10
+    num_encoder_layers: int = 6
+    num_decoder_layers: int = 6
+    num_feature_levels: int = 4
+    points_in_pillar: int = 4
+    # --- deformable attention sampling ---
+    tsa_num_points: int = 4
+    sca_num_points: int = 8
+    decoder_num_points: int = 4
+    num_reg_fcs: int = 2
+    # --- detection taxonomy and decoding ---
+    det_num_classes: int = 7
+    occ_num_classes: int = 10
+    map_num_classes: int = 6
+    max_num_boxes: int = 300
+    # --- metric ranges (frozen from the training configuration) ---
+    det_pc_range: List[float] = field(
+        default_factory=lambda: [-51.2, -51.2, -5.0, 51.2, 51.2, 5.4])
+    det_voxel_size: List[float] = field(
+        default_factory=lambda: [102.4 / 200, 102.4 / 200, 10.4])
+    occ_pc_range: List[float] = field(
+        default_factory=lambda: [-40.0, -40.0, -1.0, 40.0, 40.0, 5.4])
+    occ_voxel_size: List[float] = field(
+        default_factory=lambda: [80.0 / 200, 80.0 / 200, 6.4])
+    nuplan_occ_pc_range: List[float] = field(
+        default_factory=lambda: [-50.0, -50.0, -4.0, 50.0, 50.0, 4.0])
+    nuplan_occ_voxel_size: List[float] = field(
+        default_factory=lambda: [100.0 / 200, 100.0 / 200, 8.0 / 16])
+    map_xbound: List[float] = field(
+        default_factory=lambda: [-30.0, 30.0, 0.15])
+    map_ybound: List[float] = field(
+        default_factory=lambda: [-15.0, 15.0, 0.15])
+    frustum_range: List[float] = field(
+        default_factory=lambda: [0.0, 0.0, 1.0, 896.0, 512.0, 60.0])
+    frustum_size: List[float] = field(
+        default_factory=lambda: [16.0, 16.0, 0.5])
+    post_center_range: List[float] = field(
+        default_factory=lambda: [-61.2, -61.2, -10.0, 61.2, 61.2, 10.0])
+    # (width, height) the cameras were resized to at training time
+    image_size: List[int] = field(default_factory=lambda: [896, 512])
+    # --- export-time shape constants ---
+    num_cams: int = 8
+    # Per-camera upper bound on visible BEV queries; frames needing more raise
+    # instead of being silently truncated.
+    sca_capacity: int = 10240
+    # Which heads to export: subset of ("det", "occ", "map").
+    heads: List[str] = field(default_factory=lambda: ["det", "occ", "map"])
+
+    def __post_init__(self) -> None:
+        if len(self.det_pc_range) != 6 or len(self.occ_pc_range) != 6:
+            raise ValueError("pc_range fields must have 6 entries")
+        if self.occ_pillar_h <= 0 or self.embed_dim % self.occ_pillar_h:
+            raise ValueError(
+                f"embed_dim {self.embed_dim} must be a positive multiple of "
+                f"occ_pillar_h {self.occ_pillar_h}")
+        for name, extent in (("x",
+                              self.det_pc_range[3] - self.det_pc_range[0]),
+                             ("y",
+                              self.det_pc_range[4] - self.det_pc_range[1])):
+            size = self.bev_w if name == "x" else self.bev_h
+            if abs(extent / self.det_voxel_size[0 if name == "x" else 1] -
+                   size) > 1e-6:
+                raise ValueError(
+                    f"det_pc_range {name} extent {extent} does not tile into "
+                    f"{size} cells of {self.det_voxel_size}")
+        unknown = set(self.heads) - {"det", "occ", "map"}
+        if unknown:
+            raise ValueError(f"unknown perception heads: {sorted(unknown)}")
+        if "occ" in self.heads:
+            # The occupancy engine has one fixed output shape; both supported
+            # voxelizations must agree with it.
+            for rng, vox in ((self.occ_pc_range, self.occ_voxel_size),
+                             (self.nuplan_occ_pc_range,
+                              self.nuplan_occ_voxel_size)):
+                wh = (round((rng[3] - rng[0]) / vox[0]),
+                      round((rng[4] - rng[1]) / vox[1]))
+                if wh != (self.bev_w, self.bev_h):
+                    raise ValueError(
+                        f"occupancy grid {wh} must match the BEV grid "
+                        f"{(self.bev_w, self.bev_h)}")
+
+    @property
+    def uvtr_voxel_size(self) -> List[float]:
+        """Detection voxels with the pillar height split across ``occ_pillar_h``."""
+        return [
+            self.det_voxel_size[0],
+            self.det_voxel_size[1],
+            (self.det_pc_range[5] - self.det_pc_range[2]) / self.occ_pillar_h,
+        ]
+
+    @property
+    def voxel_shape(self) -> List[int]:
+        """``(X, Y, Z)`` voxel counts of the UVTR pooling volume."""
+        return [
+            int((self.det_pc_range[3] - self.det_pc_range[0]) /
+                self.det_voxel_size[0]),
+            int((self.det_pc_range[4] - self.det_pc_range[1]) /
+                self.det_voxel_size[1]),
+            self.occ_pillar_h,
+        ]
+
+    @property
+    def depth_channels(self) -> int:
+        """Number of frustum depth bins predicted per image feature cell."""
+        return int((self.frustum_range[5] - self.frustum_range[2]) /
+                   self.frustum_size[2])
+
+    def occ_target_spec(
+            self,
+            dataset_type: Optional[str]) -> Tuple[List[float], List[float]]:
+        """Occupancy range and voxel size for one dataset family."""
+        if dataset_type == "nuplan":
+            return self.nuplan_occ_pc_range, self.nuplan_occ_voxel_size
+        return self.occ_pc_range, self.occ_voxel_size
+
+
+@dataclass
 class Mapping:
     """Tensor-parallel placement for one exported or loaded rank.
 

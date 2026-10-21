@@ -2342,3 +2342,96 @@ def _(
                         head_size,
                         dtype=qkv.dtype,
                         device=qkv.device), torch.empty_like(past_key_value))
+
+
+# ---------------------------------------------------------------------------
+# Custom op: trt::voxel_pool (Qwen-Drive UVTR view transform)
+# ---------------------------------------------------------------------------
+
+
+def _voxel_pool_eager(
+    img_feats: torch.Tensor,
+    img_depth: torch.Tensor,
+    coords: torch.Tensor,
+    point_indices: torch.Tensor,
+    num_cams: int,
+    x_size: int,
+    y_size: int,
+    z_size: int,
+) -> torch.Tensor:
+    n_images, channels, height, width = img_feats.shape
+    batch_size = n_images // num_cams
+    depth_bins = img_depth.shape[1]
+    plane = height * width
+    slab = depth_bins * plane
+
+    point = point_indices.long()
+    batch = point // (num_cams * slab)
+    camera = (point // slab) % num_cams
+    depth_index = (point % slab) // plane
+    pixel = point % plane
+
+    flat_feats = img_feats.reshape(n_images, channels, plane)
+    flat_depth = img_depth.reshape(n_images, depth_bins, plane)
+    image = batch * num_cams + camera
+    values = flat_feats[image, :, pixel].float()
+    values = values * flat_depth[image, depth_index, pixel].float()[:, None]
+
+    voxel = ((batch * x_size + coords[:, 1].long()) * y_size +
+             coords[:, 2].long()) * z_size + coords[:, 3].long()
+    volume = torch.zeros(batch_size * x_size * y_size * z_size,
+                         channels,
+                         dtype=torch.float32,
+                         device=img_feats.device)
+    volume.index_add_(0, voxel, values)
+    volume = volume.view(batch_size, x_size, y_size, z_size,
+                         channels).permute(0, 4, 3, 2, 1)
+    return volume.to(torch.promote_types(img_feats.dtype, img_depth.dtype))
+
+
+@torch.library.custom_op("trt::voxel_pool", mutates_args=())
+def voxel_pool(
+    img_feats: torch.Tensor,
+    img_depth: torch.Tensor,
+    coords: torch.Tensor,
+    point_indices: torch.Tensor,
+    sort_indices: torch.Tensor,
+    interval_starts: torch.Tensor,
+    interval_lengths: torch.Tensor,
+    num_cams: int,
+    x_size: int,
+    y_size: int,
+    z_size: int,
+) -> torch.Tensor:
+    """Depth-weighted frustum-to-voxel pooling, accumulated in float32.
+
+    ``img_feats`` is ``[batch * num_cams, C, H, W]`` and ``img_depth`` the
+    matching ``[batch * num_cams, D, H, W]`` softmax distribution; the output is
+    ``[batch, C, z_size, y_size, x_size]``. Each valid frustum point contributes
+    one ``point_indices`` flat ``(batch, cam, D, H, W)`` index and one ``coords``
+    ``(batch, x, y, z)`` voxel.
+
+    The interval tables are for the plugin only: interval ``i`` covers
+    ``sort_indices[interval_starts[i] : interval_starts[i] +
+    interval_lengths[i]]``, one sorted contiguous run per output voxel. Ranks
+    keep the camera in the high-order digits, so several intervals can share a
+    voxel and their contributions are summed -- which is what the reference did
+    with a per-camera volume plus a cross-camera reduction, at ``num_cams`` full
+    float32 grids of allocation.
+    """
+    return _voxel_pool_eager(img_feats, img_depth, coords, point_indices,
+                             num_cams, x_size, y_size, z_size)
+
+
+@voxel_pool.register_fake
+def _(img_feats, img_depth, coords, point_indices, sort_indices,
+      interval_starts, interval_lengths, num_cams, x_size, y_size, z_size):
+    batch_size = img_feats.shape[0] // num_cams
+    return torch.empty(batch_size,
+                       img_feats.shape[1],
+                       z_size,
+                       y_size,
+                       x_size,
+                       dtype=torch.promote_types(img_feats.dtype,
+                                                 img_depth.dtype),
+                       device=img_feats.device)
