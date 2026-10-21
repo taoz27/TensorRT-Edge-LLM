@@ -997,9 +997,12 @@ def write_perception_config(config: "PerceptionConfig", out_dir: str,
     needs; the engine keeps no scene-dependent state of its own.
     """
     import json
+
+    from .._version import __version__
     os.makedirs(out_dir, exist_ok=True)
     cfg_out = {
         "model_type": config.model_type,
+        "edgellm_version": __version__,
         "dtype": str(dtype).removeprefix("torch."),
         "heads": list(config.heads),
         "num_cams": config.num_cams,
