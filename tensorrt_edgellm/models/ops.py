@@ -2411,16 +2411,22 @@ def voxel_pool(
     one ``point_indices`` flat ``(batch, cam, D, H, W)`` index and one ``coords``
     ``(batch, x, y, z)`` voxel.
 
-    The interval tables are for the plugin only: interval ``i`` covers
-    ``sort_indices[interval_starts[i] : interval_starts[i] +
+    The interval tables are read by the plugin and by the host: interval ``i``
+    covers ``sort_indices[interval_starts[i] : interval_starts[i] +
     interval_lengths[i]]``, one sorted contiguous run per output voxel. Ranks
     keep the camera in the high-order digits, so several intervals can share a
     voxel and their contributions are summed -- which is what the reference did
     with a per-camera volume plus a cross-camera reduction, at ``num_cams`` full
     float32 grids of allocation.
+
+    The export pads the per-point arrays to a fixed row count, so only the first
+    ``interval_lengths.sum()`` rows of ``coords``/``point_indices`` are real and
+    the rest are ignored by both forms.
     """
-    return _voxel_pool_eager(img_feats, img_depth, coords, point_indices,
-                             num_cams, x_size, y_size, z_size)
+    num_points = int(interval_lengths.sum())
+    return _voxel_pool_eager(img_feats, img_depth, coords[:num_points],
+                             point_indices[:num_points], num_cams, x_size,
+                             y_size, z_size)
 
 
 @voxel_pool.register_fake

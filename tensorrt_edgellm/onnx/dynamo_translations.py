@@ -1760,6 +1760,43 @@ def _gemma4_audio_attention_plugin_translation(
     )
 
 
+# ---------------------------------------------------------------------------
+# VoxelPoolPlugin (Qwen-Drive BEV frustum pooling)
+# ---------------------------------------------------------------------------
+
+_VOXEL_POOL_IO_T = OnnxUnion[onnxscript.FLOAT16, onnxscript.BFLOAT16,
+                             onnxscript.FLOAT]
+
+
+@script()
+def _voxel_pool_translation(
+    img_feats: _VOXEL_POOL_IO_T,
+    img_depth: _VOXEL_POOL_IO_T,
+    coords: onnxscript.INT32,
+    point_indices: onnxscript.INT32,
+    sort_indices: onnxscript.INT32,
+    interval_starts: onnxscript.INT32,
+    interval_lengths: onnxscript.INT32,
+    num_cams: int,
+    x_size: int,
+    y_size: int,
+    z_size: int,
+) -> _VOXEL_POOL_IO_T:
+    return _trt_edgellm.VoxelPoolPlugin(
+        img_feats,
+        img_depth,
+        coords,
+        point_indices,
+        sort_indices,
+        interval_starts,
+        interval_lengths,
+        num_cams=num_cams,
+        x_size=x_size,
+        y_size=y_size,
+        z_size=z_size,
+    )
+
+
 def build_custom_translation_table() -> dict:
     """Return the ``custom_translation_table`` for ``torch.onnx.export(dynamo=True)``.
 
@@ -1824,6 +1861,8 @@ def build_custom_translation_table() -> dict:
         _trt_ragged_attention_translation,
         torch.ops.trt.gather_nd.default:
         _gather_nd_translation,
+        torch.ops.trt.voxel_pool.default:
+        _voxel_pool_translation,
         torch.ops.trt_edgellm.int4_moe_plugin.default:
         _int4_moe_plugin_translation,
         torch.ops.trt_edgellm.Nvfp4MoePlugin.default:

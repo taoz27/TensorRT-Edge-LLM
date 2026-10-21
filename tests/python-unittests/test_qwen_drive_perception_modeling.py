@@ -34,10 +34,12 @@ from tensorrt_edgellm.config import PerceptionConfig
 from tensorrt_edgellm.models.ops import voxel_pool
 from tensorrt_edgellm.models.qwen_drive import perception_geometry as geo
 from tensorrt_edgellm.models.qwen_drive.modeling_qwen_drive_perception import (
-    BEVFormerLayer, PerceptionGeometryInputs, QwenDrivePerception,
-    SpatialCrossAttention, build_geometry_inputs, build_qwen_drive_perception,
-    build_voxel_index_inputs, ms_deformable_attn, offset_normalizer,
-    sca_spatial_shapes)
+    GEOMETRY_FIELDS, HEADS_FEATURE_INPUT_NAMES, VIEW_INPUT_NAMES,
+    BEVFormerLayer, PerceptionGeometryInputs, PerceptionHeadsEngine,
+    PerceptionViewTransformEngine, QwenDrivePerception, SpatialCrossAttention,
+    build_geometry_inputs, build_qwen_drive_perception,
+    build_voxel_index_inputs, dummy_geometry_inputs, ms_deformable_attn,
+    offset_normalizer, sca_spatial_shapes)
 
 # Tensor count of the released ``bev_modeling.*`` namespace: the strict load is only
 # an audit while both sides keep reporting the same number.
@@ -331,17 +333,28 @@ def test_geometry_inputs_are_the_documented_contract():
                               LIDAR2IMG, LIDAR2EGO, IMAGE_SHAPE, "nuplan")
 
 
-def test_voxel_index_inputs_are_the_view_transform_tuple():
-    coords, point_indices, sort_indices, interval_starts, interval_lengths = build_voxel_index_inputs(
-        PerceptionConfig(num_cams=2), LIDAR2IMG, LIDAR2EGO)
-    assert coords.dtype == point_indices.dtype == torch.int32
+def test_voxel_index_inputs_pad_to_the_export_capacity():
+    """The pooling engine is a static graph, so every array is padded to the
+    frustum ceiling and the interval table alone marks the real rows."""
+    cfg = PerceptionConfig(num_cams=2)
+    arrays = build_voxel_index_inputs(cfg, LIDAR2IMG, LIDAR2EGO)
+    coords, point_indices, sort_indices, interval_starts, interval_lengths = arrays
+    assert all(tensor.dtype == torch.int32 for tensor in arrays)
     assert coords.ndim == 2 and coords.shape[1] == 4
-    assert point_indices.numel() == coords.shape[0]
-    assert sort_indices.numel() == coords.shape[0]
-    assert interval_lengths.numel() == interval_starts.numel()
-    segments = int(interval_lengths.sum())
-    assert segments == coords.shape[0], "each point lands in one segment"
-    assert coords[:, 0].eq(0).all(), "one sweep keeps the batch slot at zero"
+    assert coords.shape[0] == cfg.max_voxel_points
+    for tensor in (point_indices, sort_indices, interval_starts,
+                   interval_lengths):
+        assert tensor.shape == (cfg.max_voxel_points, )
+
+    real_points = int(interval_lengths.sum())
+    assert 0 < real_points < coords.shape[
+        0], "the rig leaves padding at the tail"
+    assert coords[real_points:].eq(0).all()
+    assert point_indices[real_points:].eq(0).all()
+    real_intervals = int((interval_lengths > 0).sum())
+    assert interval_starts[real_intervals:].eq(0).all()
+    assert coords[:real_points, 0].eq(0).all(), \
+        "one sweep keeps the batch slot at zero"
 
 
 def test_voxel_pool_accumulates_cameras_into_one_volume():
@@ -374,3 +387,83 @@ def test_voxel_pool_accumulates_cameras_into_one_volume():
     assert torch.allclose(volume[0, :, 0, 1, 0], shared)
     assert torch.allclose(volume[0, :, 0, 0, 0], 0.5 * feats[1, :, 0, 0])
     assert volume[0, :, 0, 2, 0].eq(0).all(), "an untouched voxel stays zero"
+
+
+def test_voxel_pool_ignores_padded_rows():
+    """The engine graph is static, so the host pads the index arrays and only the
+    interval table says where the real points stop."""
+    cams, channels, bins, height, width = 2, 3, 2, 1, 2
+    plane = height * width
+    slab = bins * plane
+    feats = torch.arange(cams * channels * plane, dtype=torch.float32)
+    feats = feats.reshape(cams, channels, height, width)
+    depth = torch.full((cams, bins, height, width), 0.5)
+
+    capacity = 8
+    real = torch.tensor([[0, 0, 1, 0], [0, 0, 1, 0], [0, 0, 0, 0]],
+                        dtype=torch.int32)
+    coords = torch.cat([real, torch.zeros(capacity - 3, 4, dtype=torch.int32)])
+    # The padding rows point at image 0, and the two real intervals stop before
+    # them: 2 points in voxel (0, 0, 1, 0) and 1 in (0, 0, 0, 0).
+    points = [
+        0 * slab + 1 * plane + 1, 1 * slab + 0 * plane + 1,
+        1 * slab + 0 * plane + 0
+    ]
+    indices = torch.tensor(points + [0] * (capacity - 3), dtype=torch.int32)
+    starts = torch.tensor([0, 2] + [0] * (capacity - 2), dtype=torch.int32)
+    lengths = torch.tensor([2, 1] + [0] * (capacity - 2), dtype=torch.int32)
+
+    volume = voxel_pool(feats, depth, coords, indices, indices, starts,
+                        lengths, cams, 1, 3, 1)
+    assert coords.shape[0] == capacity and int(lengths.sum()) == 3
+    assert volume.shape == (1, channels, 1, 3, 1)
+    assert torch.allclose(volume[0, :, 0, 1, 0],
+                          0.5 * (feats[0, :, 0, 1] + feats[1, :, 0, 1]))
+    assert torch.allclose(volume[0, :, 0, 0, 0], 0.5 * feats[1, :, 0, 0])
+    assert volume[0, :, 0, 2, 0].eq(0).all()
+
+
+def test_engines_export_flat_static_bindings(perception):
+    """Both engine entry points take flat tensors -- the calibration dataclass is
+    unpacked -- and every binding is static, which is what lets the TRT builder
+    skip optimization profiles."""
+    cfg = PerceptionConfig()
+    model = perception.bev_modeling
+
+    heads = PerceptionHeadsEngine(model)
+    args, names, outputs, dynamic = heads.get_onnx_export_args(
+        dummy_geometry_inputs(cfg), "cpu", torch.float32)
+    assert names == list(HEADS_FEATURE_INPUT_NAMES) + list(GEOMETRY_FIELDS)
+    # One ``*inputs`` slot, so the per-argument specs nest inside it.
+    (per_argument, ) = dynamic
+    assert len(args) == len(names) == len(per_argument)
+    assert all(entry is None for entry in per_argument)
+    assert outputs == [
+        "bev_embed", "all_cls_scores", "all_bbox_preds", "occ_pred",
+        "seg_preds"
+    ]
+    levels = sca_spatial_shapes(cfg)
+    assert [tuple(tensor.shape[3:])
+            for tensor in args[:4]] == [tuple(shape) for shape in levels]
+
+    view = PerceptionViewTransformEngine(model)
+    args, names, outputs, dynamic = view.get_onnx_export_args(
+        "cpu", torch.float32)
+    assert names == list(VIEW_INPUT_NAMES)
+    assert all(entry is None for entry in dynamic)
+    assert outputs == [
+        f"feat_level{i}" for i in range(cfg.num_feature_levels)
+    ] + ["uvtr_occ_feat", "uvtr_bev_feat"]
+    assert args[2].shape == (cfg.max_voxel_points, 4)
+    assert args[2].dtype == torch.int32
+
+
+def test_dummy_geometry_matches_a_real_rig():
+    """The export traces with zero-filled calibration, so its shapes have to be
+    the ones a real frame produces or the engine bindings would be wrong."""
+    cfg = PerceptionConfig(num_cams=2)
+    real = build_geometry_inputs(cfg, LIDAR2IMG, LIDAR2EGO, IMAGE_SHAPE,
+                                 "nuplan")
+    dummy = dummy_geometry_inputs(cfg)
+    assert [t.shape for t in dummy] == [t.shape for t in real]
+    assert [t.dtype for t in dummy] == [t.dtype for t in real]

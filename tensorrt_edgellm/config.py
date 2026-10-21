@@ -487,6 +487,9 @@ class PerceptionConfig:
     # (width, height) the cameras were resized to at training time
     image_size: List[int] = field(default_factory=lambda: [896, 512])
     # --- export-time shape constants ---
+    # The camera count the engines are built for.  A rig with fewer cameras pads
+    # the calibration with all-invalid cameras, whose features the pooling
+    # intervals and the SCA gather lists never reference.
     num_cams: int = 8
     # Per-camera upper bound on visible BEV queries; frames needing more raise
     # instead of being silently truncated.
@@ -514,6 +517,14 @@ class PerceptionConfig:
         unknown = set(self.heads) - {"det", "occ", "map"}
         if unknown:
             raise ValueError(f"unknown perception heads: {sorted(unknown)}")
+        # The pooling kernel multiplies the frustum grid by the depth map, so the
+        # two must be the same image sampling grid (one 32x32-pixel LLM token
+        # covers a 2x2 block of the 16x16-pixel ViT cells the frustum uses).
+        frustum_wh = self.frustum_shape[:2]
+        if frustum_wh != [self.image_size[0] // 16, self.image_size[1] // 16]:
+            raise ValueError(
+                f"frustum grid {frustum_wh} must match the image feature grid "
+                f"{[self.image_size[0] // 16, self.image_size[1] // 16]}")
         if "occ" in self.heads:
             # The occupancy engine has one fixed output shape; both supported
             # voxelizations must agree with it.
@@ -552,6 +563,25 @@ class PerceptionConfig:
         """Number of frustum depth bins predicted per image feature cell."""
         return int((self.frustum_range[5] - self.frustum_range[2]) /
                    self.frustum_size[2])
+
+    @property
+    def frustum_shape(self) -> List[int]:
+        """``(W, H, D)`` sample counts of the frustum grid."""
+        return [
+            int((self.frustum_range[i + 3] - self.frustum_range[i]) /
+                self.frustum_size[i]) for i in range(3)
+        ]
+
+    @property
+    def max_voxel_points(self) -> int:
+        """Rows of the voxel-pool index inputs: the frustum ceiling on valid points.
+
+        The export pads every index array to this length and lets the interval
+        table cover only the real points, so the pooling engine stays a fully
+        static graph.
+        """
+        width, height, depth = self.frustum_shape
+        return self.num_cams * width * height * depth
 
     def occ_target_spec(
             self,

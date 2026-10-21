@@ -77,6 +77,7 @@ __all__ = [
     "build_geometry_inputs",
     "build_qwen_drive_perception",
     "build_voxel_index_inputs",
+    "dummy_geometry_inputs",
 ]
 
 _NORM_ABBR = {
@@ -747,14 +748,24 @@ class DetrTransformerDecoderLayer(BaseTransformerLayer):
         return query
 
 
+def llm_tap_grid(cfg: PerceptionConfig) -> Tuple[int, int]:
+    """``(H, W)`` of the merged image-token tap: one token covers 32x32 pixels."""
+    return cfg.image_size[1] // 32, cfg.image_size[0] // 32
+
+
+def vit_tap_grid(cfg: PerceptionConfig) -> Tuple[int, int]:
+    """``(H, W)`` of the pre-merge ViT tap: 2x finer than the LLM token grid."""
+    height, width = llm_tap_grid(cfg)
+    return 2 * height, 2 * width
+
+
 def sca_spatial_shapes(cfg: PerceptionConfig) -> List[Tuple[int, int]]:
     """The four adaptor levels the spatial cross-attention samples, in order.
 
-    One LLM image token covers 32x32 pixels (16-pixel ViT patches merged 2x2),
-    and the adaptor scale factors ``(4.0, 2.0, 1.0, 0.5)`` build the pyramid on
-    top of that grid.
+    The adaptor scale factors ``(4.0, 2.0, 1.0, 0.5)`` build the pyramid on top
+    of the LLM token grid.
     """
-    height, width = cfg.image_size[1] // 32, cfg.image_size[0] // 32
+    height, width = llm_tap_grid(cfg)
     return [(4 * height, 4 * width), (2 * height, 2 * width), (height, width),
             (height // 2, width // 2)]
 
@@ -1360,6 +1371,26 @@ class PerceptionGeometryInputs(NamedTuple):
     map_grid: torch.Tensor  # (map_h, map_w, 2) float32
 
 
+GEOMETRY_FIELDS = PerceptionGeometryInputs._fields
+
+# Exported binding names, in forward order.  ``uvtr_occ_feat`` / ``uvtr_bev_feat``
+# are produced by the view-transform engine and consumed by the heads engine, so
+# the two engines share those names.
+VIEW_INPUT_NAMES = (
+    "img_vit_feats",
+    "img_llm_feats",
+    "voxel_coords",
+    "point_indices",
+    "sort_indices",
+    "interval_starts",
+    "interval_lengths",
+)
+
+HEADS_FEATURE_INPUT_NAMES = tuple(
+    f"feat_level{level}"
+    for level in range(4)) + ("uvtr_bev_feat", "uvtr_occ_feat")
+
+
 def build_geometry_inputs(
         cfg: PerceptionConfig,
         lidar2img: np.ndarray,
@@ -1408,22 +1439,78 @@ def build_geometry_inputs(
     )
 
 
+def dummy_geometry_inputs(cfg: PerceptionConfig,
+                          device: str = "cpu") -> PerceptionGeometryInputs:
+    """Calibration inputs of the right shapes and nothing else, for export.
+
+    Graph shapes never depend on the scene, so the four camera-coupled arrays are
+    zero-filled while the two resampling windows -- which are fixed functions of
+    the config, not of a scene -- come from their real builders. ``sca_normalize``
+    is one because it is a divisor.
+    """
+    num_bev = cfg.bev_h * cfg.bev_w
+
+    def zeros(shape: Sequence[int],
+              dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        return torch.zeros(shape, device=device, dtype=dtype)
+
+    occ_pc_range, occ_voxel_size = cfg.occ_target_spec(None)
+    pc_range = np.asarray(cfg.det_pc_range, dtype=np.float32)
+    occ_grid, _, _ = geo.build_occ_grid(
+        np.asarray(occ_pc_range, dtype=np.float32),
+        np.asarray(occ_voxel_size, dtype=np.float32), pc_range, cfg.bev_h,
+        cfg.bev_w, cfg.occ_pillar_h)
+    map_grid = geo.build_map_grid(
+        pc_range, np.asarray(cfg.det_voxel_size, dtype=np.float32),
+        cfg.map_xbound, cfg.map_ybound)
+
+    return PerceptionGeometryInputs(
+        ref_2d=zeros((num_bev, 2)),
+        reference_points_cam=zeros(
+            (cfg.num_cams, num_bev, cfg.points_in_pillar, 2)),
+        sca_gather_indices=zeros((cfg.num_cams, cfg.sca_capacity),
+                                 torch.int64),
+        sca_gather_mask=zeros((cfg.num_cams, cfg.sca_capacity)),
+        sca_scatter_indices=zeros((cfg.num_cams, num_bev), torch.int64),
+        sca_normalize=torch.ones(num_bev, device=device, dtype=torch.float32),
+        occ_grid=torch.as_tensor(occ_grid).to(device=device),
+        map_grid=torch.as_tensor(map_grid).to(device=device),
+    )
+
+
 def build_voxel_index_inputs(
         cfg: PerceptionConfig,
         lidar2img: np.ndarray,
         lidar2ego: np.ndarray,
         device: torch.device = "cpu") -> Tuple[torch.Tensor, ...]:
-    """The voxel-pool index tuple the view-transform engine consumes, in call order."""
+    """The voxel-pool index tuple the view-transform engine consumes, in call order.
+
+    Every array is padded to :attr:`PerceptionConfig.max_voxel_points` rows: the
+    interval table covers only the real points, so the engine graph is static and
+    the padding is never read.
+    """
     num_cams = int(np.asarray(lidar2img).shape[0])
     coords, mask = geo.build_voxel_coords(
         lidar2img, lidar2ego,
         geo.build_frustum(cfg.frustum_range, cfg.frustum_size),
         np.asarray(cfg.det_pc_range, dtype=np.float32))
     scatter = geo.voxel_scatter(coords, mask, num_cams)
-    return tuple(
-        torch.as_tensor(scatter[key]).to(device=device, dtype=torch.int32)
-        for key in ("coords", "point_indices", "sort_indices",
-                    "interval_starts", "interval_lengths"))
+    capacity = cfg.max_voxel_points
+    tensors = []
+    for key in ("coords", "point_indices", "sort_indices", "interval_starts",
+                "interval_lengths"):
+        values = np.asarray(scatter[key])
+        pad_rows = capacity - values.shape[0]
+        if pad_rows < 0:
+            raise ValueError(
+                f"{values.shape[0]} voxel pool {key} rows exceed the export "
+                f"capacity {capacity}")
+        padding = np.zeros((pad_rows, ) + values.shape[1:], dtype=values.dtype)
+        tensors.append(
+            torch.as_tensor(np.concatenate([values, padding],
+                                           axis=0)).to(device=device,
+                                                       dtype=torch.int32))
+    return tuple(tensors)
 
 
 # ---------------------------------------------------------------------------
@@ -1751,6 +1838,40 @@ class PerceptionViewTransformEngine(nn.Module):
             (voxel_coords, point_indices, sort_indices, interval_starts,
              interval_lengths))
 
+    def get_onnx_export_args(
+        self,
+        device: str,
+        dtype: torch.dtype,
+    ) -> Tuple[tuple, List[str], List[str], tuple]:
+        """Dummy inputs, names and (all-static) dynamic-shape descriptors.
+
+        The index arrays are padded to :attr:`PerceptionConfig.max_voxel_points`
+        rows, which is the frustum ceiling, so no dimension is dynamic and the
+        interval table alone decides how many rows are real.
+        """
+        cfg = self.model.cfg
+        num_points = cfg.max_voxel_points
+        height, width = vit_tap_grid(cfg)
+        llm_height, llm_width = llm_tap_grid(cfg)
+
+        def zeros(*shape, dtype=dtype):
+            return torch.zeros(shape, device=device, dtype=dtype)
+
+        args = (
+            zeros(cfg.num_cams, height, width, cfg.vit_dim),
+            zeros(cfg.num_cams, llm_height, llm_width, cfg.llm_dim),
+            zeros(num_points, 4, dtype=torch.int32),
+            zeros(num_points, dtype=torch.int32),
+            zeros(num_points, dtype=torch.int32),
+            zeros(num_points, dtype=torch.int32),
+            zeros(num_points, dtype=torch.int32),
+        )
+        output_names = [
+            f"feat_level{level}" for level in range(cfg.num_feature_levels)
+        ] + ["uvtr_occ_feat", "uvtr_bev_feat"]
+        return (args, list(VIEW_INPUT_NAMES), output_names,
+                tuple(None for _ in args))
+
 
 class PerceptionHeadsEngine(nn.Module):
     """Graph entry for the BEV encoder, decoder and the three heads."""
@@ -1759,13 +1880,47 @@ class PerceptionHeadsEngine(nn.Module):
         super().__init__()
         self.model = model
 
-    def forward(self, feat_level0: torch.Tensor, feat_level1: torch.Tensor,
-                feat_level2: torch.Tensor, feat_level3: torch.Tensor,
-                uvtr_bev_feat: torch.Tensor, uvtr_occ_feat: torch.Tensor,
-                geometry: PerceptionGeometryInputs) -> Dict[str, torch.Tensor]:
+    def forward(self, *inputs: torch.Tensor) -> Dict[str, torch.Tensor]:
+        levels = self.model.cfg.num_feature_levels
         return self.model.run_heads(
-            (feat_level0, feat_level1, feat_level2, feat_level3),
-            uvtr_bev_feat, uvtr_occ_feat, geometry)
+            inputs[:levels], inputs[levels], inputs[levels + 1],
+            PerceptionGeometryInputs(*inputs[levels + 2:]))
+
+    def get_onnx_export_args(
+        self,
+        geometry: PerceptionGeometryInputs,
+        device: str,
+        dtype: torch.dtype,
+    ) -> Tuple[tuple, List[str], List[str], tuple]:
+        """Dummy inputs for the four adaptor levels, the UVTR feeds and calibration.
+
+        Only shapes are read here: the calibration inputs arrive as the flat
+        ``PerceptionGeometryInputs`` field order, so a synthetic-rig geometry is
+        as good as a real one for the export.
+        """
+        cfg = self.model.cfg
+        levels = sca_spatial_shapes(cfg)
+        num_bev = cfg.bev_h * cfg.bev_w
+        args = tuple(
+            torch.zeros((1, cfg.num_cams, cfg.embed_dim, height, width),
+                        device=device,
+                        dtype=dtype)
+            for height, width in levels) + (
+                torch.zeros(
+                    (num_bev, cfg.embed_dim), device=device, dtype=dtype),
+                torch.zeros(
+                    (1, cfg.embed_dim, cfg.occ_pillar_h, cfg.bev_h, cfg.bev_w),
+                    device=device,
+                    dtype=dtype),
+            ) + tuple(geometry)
+        output_names = [
+            "bev_embed", "all_cls_scores", "all_bbox_preds", "occ_pred",
+            "seg_preds"
+        ]
+        input_names = list(HEADS_FEATURE_INPUT_NAMES) + list(GEOMETRY_FIELDS)
+        # ``forward`` takes one ``*inputs`` slot, so torch.export wants the
+        # per-argument specs nested inside it.
+        return (args, input_names, output_names, (tuple(None for _ in args), ))
 
 
 # ---------------------------------------------------------------------------

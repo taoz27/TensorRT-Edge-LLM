@@ -168,6 +168,9 @@ _ACTION_MODEL_TYPES = frozenset([
     "alpamayo_r1",
     "qwen_drive",
 ])
+
+# Model types whose checkpoint carries a BEV perception stack next to the LLM.
+_PERCEPTION_MODEL_TYPES = frozenset(["qwen_drive"])
 # Which LLM-family components each model ships.  Default (unlisted model types)
 # is ``{"thinker"}``.  Add a new Talker/CP-bearing model by listing it here; no
 # other bookkeeping in this file is needed for component dispatch.
@@ -217,6 +220,10 @@ def _has_action(model_type: str) -> bool:
     return model_type in _ACTION_MODEL_TYPES
 
 
+def _has_perception(model_type: str) -> bool:
+    return model_type in _PERCEPTION_MODEL_TYPES
+
+
 def _has_code2wav(model_type: str) -> bool:
     return model_type in _CODE2WAV_MODEL_TYPES
 
@@ -251,6 +258,7 @@ _DEFAULT_LAYOUT: dict[str, str] = {
     "code2wav": "code2wav",
     "visual": "visual",
     "action": "action",
+    "perception": "perception",
     "mtp_draft": "mtp_draft",
     "dflash_draft": "dflash_draft",
     "jetspec_draft": "jetspec_draft",
@@ -4013,6 +4021,64 @@ def _export_qwen_drive_action(model_dir: str, planner_dir: str,
     logger.info("[Action] Done: %s", output_path)
 
 
+def _build_qwen_drive_perception_config(perception_cfg: dict):
+    """Build a PerceptionConfig from the perception sub-directory's config.json.
+
+    Only fields the dataclass declares are copied, so the HF boilerplate in that
+    file (``id2label``, ``transformers_version``, ...) is ignored; anything the
+    checkpoint leaves out keeps the value frozen from the training config.
+    ``nuscenes_occ_*`` is the released spelling of the default occupancy window.
+    """
+    import dataclasses
+
+    from .. import config as config_module
+    known = {
+        f.name
+        for f in dataclasses.fields(config_module.PerceptionConfig)
+    }
+    kwargs = {
+        key: value
+        for key, value in perception_cfg.items() if key in known
+    }
+    for target, released in (("occ_pc_range", "nuscenes_occ_pc_range"),
+                             ("occ_voxel_size", "nuscenes_occ_voxel_size")):
+        if released in perception_cfg:
+            kwargs[target] = perception_cfg[released]
+    return config_module.PerceptionConfig(**kwargs)
+
+
+def _export_qwen_drive_perception(model_dir: str, perception_dir: str,
+                                  perception_out_dir: str,
+                                  dtype: "torch.dtype") -> None:
+    """Export the Qwen-Drive BEV perception stack to its two ONNX engines.
+
+    Perception weights live in their own sub-directory and config, independent of
+    the root safetensors, which carry neither the ``bev_modeling.*`` tensors nor
+    the grid geometry the heads are built from.
+    """
+    os.makedirs(perception_out_dir, exist_ok=True)
+    if not perception_dir:
+        perception_dir = os.path.join(model_dir, "perception")
+    logger.info("[Perception] Loading weights from %s", perception_dir)
+    weights = _load_all_weights(perception_dir)
+    cfg = _build_qwen_drive_perception_config(_load_config(perception_dir))
+    logger.info("[Perception] BEV %dx%d, %d cameras, %d pooling points",
+                cfg.bev_h, cfg.bev_w, cfg.num_cams, cfg.max_voxel_points)
+
+    try:
+        from ..onnx.export_encoder import export_qwen_drive_perception_onnx
+        export_qwen_drive_perception_onnx(
+            output_dir=perception_out_dir,
+            weights=weights,
+            config=cfg,
+            dtype=dtype,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.exception("[Perception] ONNX export failed")
+        raise SystemExit(1) from exc
+    logger.info("[Perception] Done: %s", perception_out_dir)
+
+
 def _prepare_alpamayo_visual_params(
     config: dict,
     weights: dict,
@@ -4143,10 +4209,10 @@ def main() -> None:
         ("Comma-separated allow-list of components to export. Default (empty) "
          "exports every component the checkpoint supports. Recognized values: "
          "thinker, mtp_draft, talker, code_predictor, visual, audio, "
-         "code2wav, action; for Cosmos3 checkpoints: und_prefill, gen, "
-         "vae_encoder; for pi0.5 checkpoints: visual, prefix, action. Useful "
-         "for re-running a single stage, e.g. ``--components code_predictor`` "
-         "to refresh only the CodePredictor."),
+         "code2wav, action, perception; for Cosmos3 checkpoints: und_prefill, "
+         "gen, vae_encoder; for pi0.5 checkpoints: visual, prefix, action. "
+         "Useful for re-running a single stage, e.g. "
+         "``--components code_predictor`` to refresh only the CodePredictor."),
     )
     p.add_argument(
         "--pi05-hoist-adarms-cond",
@@ -4481,6 +4547,19 @@ def main() -> None:
         help=(
             "Path to the Qwen-Drive planner checkpoint directory "
             "(planner-sft or planner-rl). Default: <model_dir>/planner-sft."),
+    )
+    p.add_argument(
+        "--skip-perception",
+        action="store_true",
+        help="Skip BEV perception export (Qwen-Drive).",
+    )
+    p.add_argument(
+        "--perceptionDir",
+        "--perception-dir",
+        dest="perception_dir",
+        default="",
+        help=("Path to the Qwen-Drive perception checkpoint directory. "
+              "Default: <model_dir>/perception."),
     )
     p.add_argument(
         "--tp-size",
@@ -4830,7 +4909,7 @@ def main() -> None:
     _VALID_COMPONENTS = {
         "thinker", "mtp_draft", "dflash_draft", "jetspec_draft",
         "dspark_draft", "talker", "code_predictor", "visual", "audio",
-        "code2wav", "action", "dllm"
+        "code2wav", "action", "perception", "dllm"
     }
     unknown = requested_components - _VALID_COMPONENTS
     if unknown:
@@ -5110,7 +5189,11 @@ def main() -> None:
              config,
              max_kv_cache_capacity=args.max_kv_cache_capacity,
              dtype=dtype,
-             planner_dir=args.planner_dir))
+             planner_dir=args.planner_dir)),
+        (_has_perception(model_type) and not args.skip_perception
+         and not _draft_only and _allow("perception"),
+         "perception", lambda out: _export_qwen_drive_perception(
+             model_dir, args.perception_dir, out, dtype))
     ]
 
     logger.info("=" * 60)
@@ -5200,8 +5283,19 @@ def main() -> None:
         if not os.path.isdir(p_sub):
             continue
         onnx = os.path.join(p_sub, "model.onnx")
-        mb = os.path.getsize(onnx) / 1e6 if os.path.exists(onnx) else 0
-        print(f"  {component:15s}: {onnx}  ({mb:.1f} MB)")
+        if os.path.exists(onnx):
+            graphs = [onnx]
+        else:
+            # Components that ship more than one graph (perception) write one
+            # sub-directory each.
+            graphs = [
+                os.path.join(p_sub, entry, "model.onnx")
+                for entry in sorted(os.listdir(p_sub))
+                if os.path.isfile(os.path.join(p_sub, entry, "model.onnx"))
+            ]
+        for path in graphs:
+            mb = os.path.getsize(path) / 1e6
+            print(f"  {component:15s}: {path}  ({mb:.1f} MB)")
         for sidecar in _SIDECARS:
             sc_path = os.path.join(p_sub, sidecar)
             if os.path.exists(sc_path):

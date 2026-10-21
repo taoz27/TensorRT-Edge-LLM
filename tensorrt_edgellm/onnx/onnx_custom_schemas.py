@@ -2420,6 +2420,102 @@ _qsa_attention_plugin_schema = OpSchema(
         ),
     ],
 )
+# ---------------------------------------------------------------------------
+# trt_edgellm::VoxelPoolPlugin
+# ---------------------------------------------------------------------------
+
+_voxel_pool_plugin_schema = OpSchema(
+    name="VoxelPoolPlugin",
+    domain="trt_edgellm",
+    since_version=_SCHEMA_SINCE_VERSION,
+    doc=
+    ("Depth-weighted frustum-to-voxel pooling for Qwen-Drive BEV perception. "
+     "Each interval of ``sort_indices`` is one contiguous run of image points "
+     "that lands in one output voxel, so the kernel scatters and accumulates "
+     "them in float32; intervals sharing a voxel come from different cameras. "
+     "Rows of ``coords``/``point_indices`` beyond the total interval length "
+     "are padding and must not be read."),
+    inputs=[
+        OpSchema.FormalParameter(
+            name="img_feats",
+            description="Image features [batch * num_cams, C, H, W]",
+            type_str="T",
+        ),
+        OpSchema.FormalParameter(
+            name="img_depth",
+            description=
+            "Depth softmax over frustum bins [batch * num_cams, D, H, W]",
+            type_str="T",
+        ),
+        OpSchema.FormalParameter(
+            name="coords",
+            description=
+            "Target voxel (batch, x, y, z) per point [num_points, 4] (int32)",
+            type_str="tensor(int32)",
+        ),
+        OpSchema.FormalParameter(
+            name="point_indices",
+            description=
+            "Flat [batch * num_cams, D, H, W] index per point [num_points]",
+            type_str="tensor(int32)",
+        ),
+        OpSchema.FormalParameter(
+            name="sort_indices",
+            description="Point index per interval position [num_points]",
+            type_str="tensor(int32)",
+        ),
+        OpSchema.FormalParameter(
+            name="interval_starts",
+            description="First position of each interval [num_intervals]",
+            type_str="tensor(int32)",
+        ),
+        OpSchema.FormalParameter(
+            name="interval_lengths",
+            description="Point count of each interval [num_intervals]",
+            type_str="tensor(int32)",
+        ),
+    ],
+    outputs=[
+        OpSchema.FormalParameter(
+            name="voxel_space",
+            description="Pooled volume [batch, C, z_size, y_size, x_size]",
+            type_str="T",
+        ),
+    ],
+    type_constraints=[
+        (
+            "T",
+            ["tensor(float16)", "tensor(bfloat16)", "tensor(float)"],
+            "Feature and depth data type.",
+        ),
+    ],
+    attributes=[
+        OpSchema.Attribute(
+            name="num_cams",
+            type=OpSchema.AttrType.INT,
+            description="Camera count, i.e. images per batch element",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="x_size",
+            type=OpSchema.AttrType.INT,
+            description="Voxel count along x",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="y_size",
+            type=OpSchema.AttrType.INT,
+            description="Voxel count along y",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="z_size",
+            type=OpSchema.AttrType.INT,
+            description="Voxel count along z",
+            required=True,
+        ),
+    ],
+)
 
 _ALL_CUSTOM_SCHEMAS: tuple[OpSchema, ...] = (
     _attention_plugin_schema,
@@ -2452,6 +2548,7 @@ _ALL_CUSTOM_SCHEMAS: tuple[OpSchema, ...] = (
     _dflash_target_kv_cache_update_schema,
     _dflash2_grouped_dynamic_conv_schema,
     _gemma4_audio_attention_plugin_schema,
+    _voxel_pool_plugin_schema,
 )
 
 _registered_tensorrt_edgellm_schemas: bool = False

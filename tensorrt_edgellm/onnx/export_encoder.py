@@ -897,3 +897,140 @@ def write_planner_action_config(config: "PlannerConfig",
     with open(path, "w") as f:
         json.dump(cfg_out, f, indent=2)
     logger.info("Wrote planner action config.json: %s", path)
+
+
+# ---------------------------------------------------------------------------
+# Qwen-Drive BEV perception export
+# ---------------------------------------------------------------------------
+
+
+def _input_spec(input_names: list, inputs: tuple) -> list:
+    """Name, shape and dtype of each export input, for the sidecar config."""
+    return [{
+        "name": name,
+        "shape": list(tensor.shape),
+        "dtype": str(tensor.dtype).removeprefix("torch."),
+    } for name, tensor in zip(input_names, inputs)]
+
+
+def _count_onnx_ops(model_path: str, op_type: str) -> int:
+    import onnx
+    model = onnx.load(model_path, load_external_data=False)
+    return sum(1 for node in model.graph.node if node.op_type == op_type)
+
+
+def export_qwen_drive_perception_onnx(
+    output_dir: str,
+    weights: dict,
+    config: "PerceptionConfig",
+    dtype: torch.dtype = torch.bfloat16,
+) -> None:
+    """Export Qwen-Drive BEV perception to the view-transform and heads engines.
+
+    The split sits where the multi-camera voxel volume dies: the view transform
+    consumes the image taps plus the rig-derived pooling indices and is the only
+    graph with a ``trt::voxel_pool`` node, while the heads graph takes fixed-size
+    features plus the calibration tensors and holds the BEV encoder, the query
+    decoder and the three output heads.
+
+    Args:
+        output_dir: Destination directory; gets ``view_transform/model.onnx``,
+                    ``heads/model.onnx`` and the sidecar ``config.json``.
+        weights:    Flat ``{key: tensor}`` dict of the perception checkpoint
+                    (must include ``bev_modeling.*`` keys).
+        config:     :class:`~config.PerceptionConfig` with the head geometry.
+        dtype:      Weight dtype (default ``bfloat16``, the tuned one).
+    """
+    device = "cpu"
+    os.makedirs(output_dir, exist_ok=True)
+
+    from ..models.qwen_drive.modeling_qwen_drive_perception import (
+        PerceptionHeadsEngine, PerceptionViewTransformEngine,
+        build_qwen_drive_perception, dummy_geometry_inputs)
+
+    logger.info("Building Qwen-Drive perception model ...")
+    model = build_qwen_drive_perception(config, weights, dtype).to(device)
+
+    engines = {
+        "view_transform": PerceptionViewTransformEngine(model.bev_modeling),
+        "heads": PerceptionHeadsEngine(model.bev_modeling),
+    }
+
+    export_spec = {}
+    for component, engine in engines.items():
+        output_path = os.path.join(output_dir, component, "model.onnx")
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        if component == "heads":
+            args, input_names, output_names, dynamic_shapes = (
+                engine.get_onnx_export_args(
+                    dummy_geometry_inputs(config, device), device, dtype))
+        else:
+            args, input_names, output_names, dynamic_shapes = (
+                engine.get_onnx_export_args(device, dtype))
+        logger.info("Exporting %s engine to %s ...", component, output_path)
+        _run_dynamo_export(engine, args, output_path, input_names,
+                           output_names, dynamic_shapes)
+        export_spec[component] = {
+            "inputs": _input_spec(input_names, args),
+            "outputs": list(output_names),
+        }
+
+    voxel_nodes = _count_onnx_ops(
+        os.path.join(output_dir, "view_transform", "model.onnx"),
+        "VoxelPoolPlugin")
+    assert voxel_nodes == 1, \
+        f"view-transform graph carries {voxel_nodes} VoxelPoolPlugin nodes, " \
+        "expected exactly 1"
+
+    write_perception_config(config, output_dir, export_spec, dtype)
+
+
+def write_perception_config(config: "PerceptionConfig", out_dir: str,
+                            engines: dict, dtype: torch.dtype) -> None:
+    """Write the perception config.json for the runtime and the validation runner.
+
+    ``engines`` is the per-component binding contract produced by the export, so
+    the shapes recorded here are the ones the graphs were actually traced with.
+    The head sections carry the de-normalization constants the host-side decode
+    needs; the engine keeps no scene-dependent state of its own.
+    """
+    import json
+    os.makedirs(out_dir, exist_ok=True)
+    cfg_out = {
+        "model_type": config.model_type,
+        "dtype": str(dtype).removeprefix("torch."),
+        "heads": list(config.heads),
+        "num_cams": config.num_cams,
+        "image_size": list(config.image_size),
+        "embed_dim": config.embed_dim,
+        "bev_size": [config.bev_h, config.bev_w],
+        "occ_pillar_h": config.occ_pillar_h,
+        "sca_capacity": config.sca_capacity,
+        "max_voxel_points": config.max_voxel_points,
+        "voxel_shape": list(config.voxel_shape),
+        "det": {
+            "num_classes": config.det_num_classes,
+            "num_query": config.num_query,
+            "code_size": config.code_size,
+            "max_num_boxes": config.max_num_boxes,
+            "pc_range": list(config.det_pc_range),
+            "post_center_range": list(config.post_center_range),
+        },
+        "occ": {
+            "num_classes": config.occ_num_classes,
+            "pc_range": list(config.occ_pc_range),
+            "voxel_size": list(config.occ_voxel_size),
+            "nuplan_pc_range": list(config.nuplan_occ_pc_range),
+            "nuplan_voxel_size": list(config.nuplan_occ_voxel_size),
+        },
+        "map": {
+            "num_classes": config.map_num_classes,
+            "xbound": list(config.map_xbound),
+            "ybound": list(config.map_ybound),
+        },
+        "engines": engines,
+    }
+    path = os.path.join(out_dir, "config.json")
+    with open(path, "w") as f:
+        json.dump(cfg_out, f, indent=2)
+    logger.info("Wrote perception config.json: %s", path)
