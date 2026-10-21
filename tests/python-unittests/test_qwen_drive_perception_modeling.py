@@ -29,6 +29,7 @@ import numpy as np
 import pytest
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from tensorrt_edgellm.config import PerceptionConfig
 from tensorrt_edgellm.models.ops import voxel_pool
@@ -37,6 +38,7 @@ from tensorrt_edgellm.models.qwen_drive.modeling_qwen_drive_perception import (
     GEOMETRY_FIELDS, HEADS_FEATURE_INPUT_NAMES, VIEW_INPUT_NAMES,
     BEVFormerLayer, PerceptionGeometryInputs, PerceptionHeadsEngine,
     PerceptionViewTransformEngine, QwenDrivePerception, SpatialCrossAttention,
+    _Fp32ConvTranspose2d, _Fp32Upsample, _GlobalMeanPool2d,
     build_geometry_inputs, build_qwen_drive_perception,
     build_voxel_index_inputs, dummy_geometry_inputs, ms_deformable_attn,
     offset_normalizer, sca_spatial_shapes)
@@ -467,3 +469,43 @@ def test_dummy_geometry_matches_a_real_rig():
     dummy = dummy_geometry_inputs(cfg)
     assert [t.shape for t in dummy] == [t.shape for t in real]
     assert [t.dtype for t in dummy] == [t.dtype for t in real]
+
+
+def test_trt_dtype_workarounds_compute_in_fp32_and_return_bf16():
+    """The three TRT-avoidance layers keep the graph dtype on both ends.
+
+    TensorRT 10.14 has no bf16 resize or deconvolution kernel and rejects a
+    strongly typed mixed Conv, so these layers widen to fp32 internally. The
+    export only stays honest if the output dtype is still the tap dtype.
+    """
+    x = torch.randn(2, 3, 4, 4).to(torch.bfloat16)
+
+    up = _Fp32Upsample(scale_factor=2.0, align_corners=False)
+    out = up(x)
+    assert out.dtype == torch.bfloat16 and out.shape == (2, 3, 8, 8)
+    assert torch.equal(
+        out,
+        F.interpolate(x.float(),
+                      scale_factor=2.0,
+                      mode="bilinear",
+                      align_corners=False).to(torch.bfloat16))
+
+    deconv = _Fp32ConvTranspose2d(3, 6, kernel_size=2, stride=2)
+    deconv.load_state_dict(
+        nn.ConvTranspose2d(3, 6, kernel_size=2, stride=2).state_dict())
+    deconv.weight.data = deconv.weight.data.to(torch.bfloat16)
+    deconv.bias.data = deconv.bias.data.to(torch.bfloat16)
+    out = deconv(x)
+    assert out.dtype == torch.bfloat16 and out.shape == (2, 6, 8, 8)
+    expected = F.conv_transpose2d(x.float(),
+                                  deconv.weight.float(),
+                                  deconv.bias.float(),
+                                  stride=2)
+    assert torch.equal(out, expected.to(torch.bfloat16))
+
+    pooled = _GlobalMeanPool2d()(x)
+    assert pooled.shape == (2, 3, 1, 1)
+    assert torch.allclose(pooled.float(),
+                          F.adaptive_avg_pool2d(x.float(), (1, 1)).float(),
+                          rtol=1e-2,
+                          atol=1e-2)

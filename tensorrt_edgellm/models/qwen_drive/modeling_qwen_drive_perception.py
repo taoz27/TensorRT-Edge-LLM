@@ -870,6 +870,23 @@ class LayerNorm2d(nn.Module):
         return self.weight[:, None, None] * x + self.bias[:, None, None]
 
 
+class _Fp32ConvTranspose2d(nn.ConvTranspose2d):
+    """Deconvolution that runs in fp32 and returns to the graph dtype.
+
+    TensorRT has no bf16 deconvolution kernel and the exported graphs are
+    strongly typed, so the upsampling stages would not build at the checkpoint
+    dtype.  bf16 taps convert into fp32 without loss and the result is rounded
+    back once, which is the rounding a bf16 kernel would have applied.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = F.conv_transpose2d(
+            x.float(), self.weight.float(),
+            None if self.bias is None else self.bias.float(), self.stride,
+            self.padding, self.output_padding, self.groups, self.dilation)
+        return out.to(x.dtype)
+
+
 class SimpleFPN(nn.Module):
     """ViTDet-style single-input feature pyramid.
 
@@ -889,18 +906,24 @@ class SimpleFPN(nn.Module):
             out_dim = dim
             if scale == 4.0:
                 layers += [
-                    nn.ConvTranspose2d(dim, dim // 2, kernel_size=2, stride=2),
+                    _Fp32ConvTranspose2d(dim,
+                                         dim // 2,
+                                         kernel_size=2,
+                                         stride=2),
                     LayerNorm2d(dim // 2),
                     nn.GELU(),
-                    nn.ConvTranspose2d(dim // 2,
-                                       dim // 4,
-                                       kernel_size=2,
-                                       stride=2),
+                    _Fp32ConvTranspose2d(dim // 2,
+                                         dim // 4,
+                                         kernel_size=2,
+                                         stride=2),
                 ]
                 out_dim = dim // 4
             elif scale == 2.0:
                 layers.append(
-                    nn.ConvTranspose2d(dim, dim // 2, kernel_size=2, stride=2))
+                    _Fp32ConvTranspose2d(dim,
+                                         dim // 2,
+                                         kernel_size=2,
+                                         stride=2))
                 out_dim = dim // 2
             elif scale == 1.0:
                 pass
@@ -924,6 +947,19 @@ class SimpleFPN(nn.Module):
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, ...]:
         """``x`` is ``[B, C, H, W]``; returns one feature map per scale."""
         return tuple(stage(x) for stage in self.stages)
+
+
+class _GlobalMeanPool2d(nn.Module):
+    """Parameter-free global average pooling.
+
+    ``nn.AdaptiveAvgPool2d`` holds the same value on this fixed grid, but the
+    ONNX exporter lowers it through sequence nodes that the TRT parser rejects.
+    Staying a module keeps the checkpoint indices of the conv/norm that follow
+    it in the ASPP branch.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x.mean(dim=(-2, -1), keepdim=True)
 
 
 class _ASPPModule(nn.Module):
@@ -972,7 +1008,7 @@ class ASPP(nn.Module):
                                  padding=dilations[3],
                                  dilation=dilations[3])
         self.global_avg_pool = nn.Sequential(
-            nn.AdaptiveAvgPool2d((1, 1)),
+            _GlobalMeanPool2d(),
             nn.Conv2d(inplanes, mid_channels, 1, stride=1, bias=False),
             nn.GroupNorm(32, mid_channels),
             nn.ReLU(),
@@ -987,10 +1023,11 @@ class ASPP(nn.Module):
         x2 = self.aspp2(x)
         x3 = self.aspp3(x)
         x4 = self.aspp4(x)
-        x5 = F.interpolate(self.global_avg_pool(x),
-                           size=x4.shape[2:],
-                           mode="bilinear",
-                           align_corners=True)
+        # Bilinear upsampling of a constant 1x1 map is a broadcast. Both the
+        # interpolate and the expand form lower to graph nodes the TRT parser
+        # rejects, so tile the constant map over the static feature grid.
+        pooled = self.global_avg_pool(x)
+        x5 = pooled.repeat(1, 1, x4.shape[2], x4.shape[3])
         x = self.relu(
             self.bn1(self.conv1(torch.cat((x1, x2, x3, x4, x5), dim=1))))
         return self.dropout(x)
@@ -1133,6 +1170,27 @@ class ResidualStage3D(nn.Module):
         return self.blocks(x)
 
 
+class _Fp32Upsample(nn.Module):
+    """Bilinear upsampling in fp32, with the graph dtype restored on the output.
+
+    TensorRT 10.14 has no resize kernel at all in bf16, strongly typed graphs
+    therefore cannot upsample at the checkpoint dtype, and this converts to fp32
+    and rounds back once. Parameter free, so it keeps the checkpoint indices of
+    the blocks that follow it in a sequential container.
+    """
+
+    def __init__(self, scale_factor: float, align_corners: bool = True):
+        super().__init__()
+        self.scale_factor = scale_factor
+        self.align_corners = align_corners
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.interpolate(x.float(),
+                             scale_factor=self.scale_factor,
+                             mode="bilinear",
+                             align_corners=self.align_corners).to(x.dtype)
+
+
 class OccVoxelUNetRefiner(nn.Module):
     """Residual 3D U-Net that refines the occupancy volume, downsampling only in XY."""
 
@@ -1150,6 +1208,7 @@ class OccVoxelUNetRefiner(nn.Module):
         self.dec1 = ResidualStage3D(c2 + c1, c1)
         self.dec0 = ResidualStage3D(c1 + c0, c0)
         self.out_block = ResidualStage3D(c0, c0)
+        self.upsample = _Fp32Upsample(scale_factor=2.0, align_corners=False)
         self.out_proj = nn.Sequential(
             nn.Conv3d(c0,
                       out_channels,
@@ -1161,12 +1220,19 @@ class OccVoxelUNetRefiner(nn.Module):
             nn.ReLU(inplace=True),
         )
 
-    @staticmethod
-    def _upsample_to(x: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        return F.interpolate(x,
-                             size=target.shape[2:],
-                             mode="trilinear",
-                             align_corners=False)
+    def _upsample_to(self, x: torch.Tensor) -> torch.Tensor:
+        """Bilinear upsampling of every depth slice, with the pillar axis intact.
+
+        Each stage of this U-Net strides ``(1, 2, 2)``, so the pillar length never
+        changes and trilinear collapses onto bilinear per slice: on an axis whose
+        size is unchanged the half-pixel coordinates land exactly on the input
+        taps.
+        """
+        num, channels, depth = x.shape[:3]
+        flat = self.upsample(
+            x.reshape(num, channels * depth, x.shape[3], x.shape[4]))
+        return flat.reshape(num, channels, depth, 2 * x.shape[3],
+                            2 * x.shape[4])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         skip0 = self.input_proj(x)
@@ -1174,9 +1240,9 @@ class OccVoxelUNetRefiner(nn.Module):
         skip2 = self.enc2(skip1)
         x = self.bottleneck(self.enc3(skip2))
 
-        x = self.dec2(torch.cat([self._upsample_to(x, skip2), skip2], dim=1))
-        x = self.dec1(torch.cat([self._upsample_to(x, skip1), skip1], dim=1))
-        x = self.dec0(torch.cat([self._upsample_to(x, skip0), skip0], dim=1))
+        x = self.dec2(torch.cat([self._upsample_to(x), skip2], dim=1))
+        x = self.dec1(torch.cat([self._upsample_to(x), skip1], dim=1))
+        x = self.dec0(torch.cat([self._upsample_to(x), skip0], dim=1))
         return self.out_proj(self.out_block(x))
 
 
@@ -1223,9 +1289,7 @@ class _Up(nn.Module):
                  out_channels: int,
                  scale_factor: int = 2):
         super().__init__()
-        self.up = nn.Upsample(scale_factor=scale_factor,
-                              mode="bilinear",
-                              align_corners=True)
+        self.up = _Fp32Upsample(scale_factor=float(scale_factor))
         self.conv = nn.Sequential(
             nn.Conv2d(in_channels,
                       out_channels,
@@ -1265,7 +1329,7 @@ class MapSegEncode(nn.Module):
         self.layer3 = self._make_layer(128, 256, blocks=2, stride=2)
         self.up1 = _Up(64 + 256, 256, scale_factor=4)
         self.up2 = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True),
+            _Fp32Upsample(scale_factor=2.0),
             nn.Conv2d(256, 128, kernel_size=3, padding=1, bias=False),
             _gn(128),
             nn.ReLU(inplace=True),

@@ -448,6 +448,81 @@ def _fix_zero_volume_initializers(onnx_path: str) -> None:
     onnx.save(model, onnx_path)
 
 
+def _cast_fp32_conv_kernels(onnx_path: str) -> None:
+    """Give every Conv/GEMM/MatMul weight the dtype of the tensor it consumes.
+
+    The dynamo exporter folds evaluation-mode BatchNorm into the preceding Conv
+    and emits the fused kernel as an FP32 initializer even when the checkpoint
+    weight was BF16/FP16.  A strongly typed TRT network rejects the mixed Conv
+    ("``input`` and ``kernel`` must be of same type"), and TRT would fold the
+    pair into the activation dtype itself anyway, so the downgrade loses
+    nothing the engine would have kept.
+    """
+    import numpy as np
+
+    model = onnx.load(onnx_path)
+    initializers = {init.name: init for init in model.graph.initializer}
+    elem_types = {
+        value.name: value.type.tensor_type.elem_type
+        for value in (list(model.graph.input) + list(model.graph.output) +
+                      list(model.graph.value_info))
+    }
+    elem_types.update({
+        name: init.data_type
+        for name, init in initializers.items()
+    })
+
+    compute_types = (onnx.TensorProto.BFLOAT16, onnx.TensorProto.FLOAT16)
+    targets: dict = {}
+    for node in model.graph.node:
+        if node.op_type not in ("Conv", "ConvTranspose", "Gemm", "MatMul"):
+            continue
+        activation = None
+        for name in node.input:
+            if name not in initializers and elem_types.get(
+                    name) in compute_types:
+                activation = elem_types[name]
+                break
+        if activation is None:
+            continue
+        for name in node.input:
+            init = initializers.get(name)
+            if init is not None and init.data_type == onnx.TensorProto.FLOAT:
+                targets[name] = activation
+
+    if not targets:
+        return
+
+    import ml_dtypes
+
+    for name, target in targets.items():
+        init = initializers[name]
+        data = np.asarray(onnx.numpy_helper.to_array(init), dtype=np.float32)
+        data = (data.astype(ml_dtypes.bfloat16) if target
+                == onnx.TensorProto.BFLOAT16 else data.astype(np.float16))
+        init.CopyFrom(onnx.numpy_helper.from_array(data, name=name))
+        for value_info in model.graph.value_info:
+            if value_info.name == name:
+                value_info.type.tensor_type.elem_type = target
+    logger.info("TRT fix: cast %d FP32 Conv kernel(s) to the activation dtype",
+                len(targets))
+
+    data_file = os.path.basename(onnx_path) + ".data"
+    ext_path = os.path.join(os.path.dirname(onnx_path), data_file)
+    if os.path.isfile(ext_path):
+        # onnx.save_model appends to an existing file, which would leave the
+        # replaced payloads behind as garbage.
+        os.remove(ext_path)
+    onnx.save_model(
+        model,
+        onnx_path,
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location=data_file,
+        convert_attribute=True,
+    )
+
+
 def _strip_onnxscript_internal_attrs(onnx_path: str) -> None:
     """Remove ``_outputs`` attributes injected by onnxscript multi-output ops.
 

@@ -56,8 +56,9 @@ import torch
 import torch.nn as nn
 
 from .dynamo_translations import build_custom_translation_table
-from .export import (_OPSET_VERSION, _fix_initializer_dtypes,
-                     _fix_nvfp4_weight_dtype, _permissive_inline_opset,
+from .export import (_OPSET_VERSION, _cast_fp32_conv_kernels,
+                     _fix_initializer_dtypes, _fix_nvfp4_weight_dtype,
+                     _permissive_inline_opset,
                      _strip_onnxscript_internal_attrs,
                      setup_fp8_qkv_scales_for_export)
 
@@ -970,6 +971,7 @@ def export_qwen_drive_perception_onnx(
         logger.info("Exporting %s engine to %s ...", component, output_path)
         _run_dynamo_export(engine, args, output_path, input_names,
                            output_names, dynamic_shapes)
+        _cast_fp32_conv_kernels(output_path)
         export_spec[component] = {
             "inputs": _input_spec(input_names, args),
             "outputs": list(output_names),
