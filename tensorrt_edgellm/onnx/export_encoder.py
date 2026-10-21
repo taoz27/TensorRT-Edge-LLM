@@ -1023,12 +1023,18 @@ def write_perception_config(config: "PerceptionConfig", out_dir: str,
         "sca_capacity": config.sca_capacity,
         "max_voxel_points": config.max_voxel_points,
         "voxel_shape": list(config.voxel_shape),
+        # The C++ host geometry precompute rebuilds the frustum grid and the voxel
+        # lattice from these; they are graph-shaping constants, not per-frame data.
+        "frustum_range": list(config.frustum_range),
+        "frustum_size": list(config.frustum_size),
+        "points_in_pillar": config.points_in_pillar,
         "det": {
             "num_classes": config.det_num_classes,
             "num_query": config.num_query,
             "code_size": config.code_size,
             "max_num_boxes": config.max_num_boxes,
             "pc_range": list(config.det_pc_range),
+            "voxel_size": list(config.det_voxel_size),
             "post_center_range": list(config.post_center_range),
         },
         "occ": {

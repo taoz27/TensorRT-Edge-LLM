@@ -255,6 +255,11 @@ std::vector<float> axisCenterCoords(
     return values;
 }
 
+std::array<float, 16> invertTransform(std::array<float, 16> const& transform)
+{
+    return invertMat4(transform);
+}
+
 VoxelPoolInputs buildVoxelPoolInputs(GeometryConfig const& cfg, CameraCalibration const& calibration)
 {
     validateCalibration(calibration);

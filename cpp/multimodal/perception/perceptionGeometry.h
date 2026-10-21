@@ -214,6 +214,12 @@ std::vector<float> axisCenterCoords(
  */
 VoxelPoolInputs buildVoxelPoolInputs(GeometryConfig const& cfg, CameraCalibration const& calibration);
 
+/*!
+ * \brief Gauss-Jordan inverse of a 4x4 row-major transform, evaluated in double and rounded once per entry.
+ * \throw std::runtime_error when the matrix is singular.
+ */
+std::array<float, 16> invertTransform(std::array<float, 16> const& transform);
+
 //! \brief BEV query lattice for the temporal self-attention and the camera projection.
 ReferencePoints buildReferencePoints(GeometryConfig const& cfg);
 
