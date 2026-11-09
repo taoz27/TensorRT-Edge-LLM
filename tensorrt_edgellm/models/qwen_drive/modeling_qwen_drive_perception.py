@@ -39,9 +39,12 @@ everything else is transcribed as-is.
   ``trt::voxel_pool`` stays a custom op, because cross-camera scatter-add into a
   voxel grid has no TRT-native form.
 
-Two graph entry points come out of this file, split where the multi-camera voxel
-volume dies (plan D-C6) so that the per-camera frustum intermediates never
-coexist with the BEV transformer activations:
+One graph entry point comes out of this file: :class:`PerceptionEngine`, the
+whole stack in a single graph, so the multi-camera voxel volume stays inside the
+engine instead of being materialized as an inter-engine binding.
+
+The two halves are still separate modules, because the fused entry point builds
+its bindings from their argument specs:
 
 * :class:`PerceptionViewTransformEngine` — feature adaptors, depth net, pooling.
 * :class:`PerceptionHeadsEngine` — BEVFormer encoder/decoder and the three heads.
@@ -70,6 +73,7 @@ from . import perception_geometry as geo
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "PerceptionEngine",
     "PerceptionGeometryInputs",
     "PerceptionHeadsEngine",
     "PerceptionViewTransformEngine",
@@ -1454,6 +1458,9 @@ HEADS_FEATURE_INPUT_NAMES = tuple(
     f"feat_level{level}"
     for level in range(4)) + ("uvtr_bev_feat", "uvtr_occ_feat")
 
+# The fused graph takes the view-transform inputs followed by the calibration.
+PERCEPTION_INPUT_NAMES = VIEW_INPUT_NAMES + GEOMETRY_FIELDS
+
 
 def build_geometry_inputs(
         cfg: PerceptionConfig,
@@ -1985,6 +1992,53 @@ class PerceptionHeadsEngine(nn.Module):
         # ``forward`` takes one ``*inputs`` slot, so torch.export wants the
         # per-argument specs nested inside it.
         return (args, input_names, output_names, (tuple(None for _ in args), ))
+
+
+class PerceptionEngine(nn.Module):
+    """Graph entry for the whole perception stack in one engine.
+
+    The fused graph is the concatenation of the view-transform and heads
+    graphs: the four adaptor levels and the UVTR volume stay internal, so only
+    the calibration and the image taps come in and only the head outputs leave.
+    """
+
+    def __init__(self, model: BEVFormerModelV2):
+        super().__init__()
+        self.model = model
+
+    def forward(self, *inputs: torch.Tensor) -> Dict[str, torch.Tensor]:
+        view_inputs = inputs[:len(VIEW_INPUT_NAMES)]
+        geometry = PerceptionGeometryInputs(*inputs[len(VIEW_INPUT_NAMES):])
+        *mlvl_feats, voxel_space, uvtr_bev = (self.model.run_view_transform(
+            view_inputs[0], view_inputs[1], view_inputs[2:]))
+        return self.model.run_heads(mlvl_feats, uvtr_bev, voxel_space,
+                                    geometry)
+
+    def get_onnx_export_args(
+        self,
+        geometry: PerceptionGeometryInputs,
+        device: str,
+        dtype: torch.dtype,
+    ) -> Tuple[tuple, List[str], List[str], tuple]:
+        """Dummy inputs, names and (all-static) dynamic-shape descriptors.
+
+        The view half contributes the image taps and the pooling index tables,
+        the heads half contributes the calibration; the feature tensors that
+        used to be the inter-engine bindings are dropped here because they are
+        produced and consumed inside the fused graph.
+        """
+        view_args, view_names, _, _ = PerceptionViewTransformEngine(
+            self.model).get_onnx_export_args(device, dtype)
+        head_args, head_names, output_names, _ = PerceptionHeadsEngine(
+            self.model).get_onnx_export_args(geometry, device, dtype)
+        geometry_args = head_args[len(HEADS_FEATURE_INPUT_NAMES):]
+        args = tuple(view_args) + tuple(geometry_args)
+        input_names = list(view_names) + list(
+            head_names[len(HEADS_FEATURE_INPUT_NAMES):])
+        # ``forward`` takes one ``*inputs`` slot, so torch.export wants the
+        # per-argument specs nested inside it.
+        return (args, input_names, list(output_names),
+                (tuple(None for _ in args), ))
 
 
 # ---------------------------------------------------------------------------

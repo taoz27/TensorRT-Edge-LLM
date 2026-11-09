@@ -936,17 +936,15 @@ def export_qwen_drive_perception_onnx(
     config: "PerceptionConfig",
     dtype: torch.dtype = torch.bfloat16,
 ) -> None:
-    """Export Qwen-Drive BEV perception to the view-transform and heads engines.
+    """Export Qwen-Drive BEV perception as one fused engine.
 
-    The split sits where the multi-camera voxel volume dies: the view transform
-    consumes the image taps plus the rig-derived pooling indices and is the only
-    graph with a ``trt::voxel_pool`` node, while the heads graph takes fixed-size
-    features plus the calibration tensors and holds the BEV encoder, the query
-    decoder and the three output heads.
+    The view transform and the heads were separate engines when the multi-camera
+    voxel volume had to be materialized between them; keeping it inside a single
+    graph removes that round trip and the inter-engine bindings.
 
     Args:
-        output_dir: Destination directory; gets ``view_transform/model.onnx``,
-                    ``heads/model.onnx`` and the sidecar ``config.json``.
+        output_dir: Destination directory; gets ``perception/model.onnx`` and
+                    the sidecar ``config.json``.
         weights:    Flat ``{key: tensor}`` dict of the perception checkpoint
                     (must include ``bev_modeling.*`` keys).
         config:     :class:`~config.PerceptionConfig` with the head geometry.
@@ -956,42 +954,31 @@ def export_qwen_drive_perception_onnx(
     os.makedirs(output_dir, exist_ok=True)
 
     from ..models.qwen_drive.modeling_qwen_drive_perception import (
-        PerceptionHeadsEngine, PerceptionViewTransformEngine,
-        build_qwen_drive_perception, dummy_geometry_inputs)
+        PerceptionEngine, build_qwen_drive_perception, dummy_geometry_inputs)
 
     logger.info("Building Qwen-Drive perception model ...")
     model = build_qwen_drive_perception(config, weights, dtype).to(device)
 
-    engines = {
-        "view_transform": PerceptionViewTransformEngine(model.bev_modeling),
-        "heads": PerceptionHeadsEngine(model.bev_modeling),
-    }
-
-    export_spec = {}
-    for component, engine in engines.items():
-        output_path = os.path.join(output_dir, component, "model.onnx")
-        os.makedirs(os.path.dirname(output_path), exist_ok=True)
-        if component == "heads":
-            args, input_names, output_names, dynamic_shapes = (
-                engine.get_onnx_export_args(
-                    dummy_geometry_inputs(config, device), device, dtype))
-        else:
-            args, input_names, output_names, dynamic_shapes = (
-                engine.get_onnx_export_args(device, dtype))
-        logger.info("Exporting %s engine to %s ...", component, output_path)
-        _run_dynamo_export(engine, args, output_path, input_names,
-                           output_names, dynamic_shapes)
-        _cast_fp32_conv_kernels(output_path)
-        export_spec[component] = {
+    component = "perception"
+    engine = PerceptionEngine(model.bev_modeling)
+    output_path = os.path.join(output_dir, component, "model.onnx")
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    args, input_names, output_names, dynamic_shapes = engine.get_onnx_export_args(
+        dummy_geometry_inputs(config, device), device, dtype)
+    logger.info("Exporting %s engine to %s ...", component, output_path)
+    _run_dynamo_export(engine, args, output_path, input_names, output_names,
+                       dynamic_shapes)
+    _cast_fp32_conv_kernels(output_path)
+    export_spec = {
+        component: {
             "inputs": _input_spec(input_names, args),
             "outputs": list(output_names),
         }
+    }
 
-    voxel_nodes = _count_onnx_ops(
-        os.path.join(output_dir, "view_transform", "model.onnx"),
-        "VoxelPoolPlugin")
+    voxel_nodes = _count_onnx_ops(output_path, "VoxelPoolPlugin")
     assert voxel_nodes == 1, \
-        f"view-transform graph carries {voxel_nodes} VoxelPoolPlugin nodes, " \
+        f"perception graph carries {voxel_nodes} VoxelPoolPlugin nodes, " \
         "expected exactly 1"
 
     write_perception_config(config, output_dir, export_spec, dtype)

@@ -35,8 +35,9 @@ from tensorrt_edgellm.config import PerceptionConfig
 from tensorrt_edgellm.models.ops import voxel_pool
 from tensorrt_edgellm.models.qwen_drive import perception_geometry as geo
 from tensorrt_edgellm.models.qwen_drive.modeling_qwen_drive_perception import (
-    GEOMETRY_FIELDS, HEADS_FEATURE_INPUT_NAMES, VIEW_INPUT_NAMES,
-    BEVFormerLayer, PerceptionGeometryInputs, PerceptionHeadsEngine,
+    GEOMETRY_FIELDS, HEADS_FEATURE_INPUT_NAMES, PERCEPTION_INPUT_NAMES,
+    VIEW_INPUT_NAMES, BEVFormerLayer, PerceptionEngine,
+    PerceptionGeometryInputs, PerceptionHeadsEngine,
     PerceptionViewTransformEngine, QwenDrivePerception, SpatialCrossAttention,
     _Fp32ConvTranspose2d, _Fp32Upsample, _GlobalMeanPool2d,
     build_geometry_inputs, build_qwen_drive_perception,
@@ -426,7 +427,7 @@ def test_voxel_pool_ignores_padded_rows():
 
 
 def test_engines_export_flat_static_bindings(perception):
-    """Both engine entry points take flat tensors -- the calibration dataclass is
+    """The engine entry points take flat tensors -- the calibration dataclass is
     unpacked -- and every binding is static, which is what lets the TRT builder
     skip optimization profiles."""
     cfg = PerceptionConfig()
@@ -458,6 +459,19 @@ def test_engines_export_flat_static_bindings(perception):
     ] + ["uvtr_occ_feat", "uvtr_bev_feat"]
     assert args[2].shape == (cfg.max_voxel_points, 4)
     assert args[2].dtype == torch.int32
+
+    fused = PerceptionEngine(model)
+    args, names, outputs, dynamic = fused.get_onnx_export_args(
+        dummy_geometry_inputs(cfg), "cpu", torch.float32)
+    assert names == list(PERCEPTION_INPUT_NAMES)
+    (per_argument, ) = dynamic
+    assert len(args) == len(names) == len(per_argument)
+    assert all(entry is None for entry in per_argument)
+    # The inter-engine feature tensors are internal to the fused graph.
+    assert outputs == [
+        "bev_embed", "all_cls_scores", "all_bbox_preds", "occ_pred",
+        "seg_preds"
+    ]
 
 
 def test_dummy_geometry_matches_a_real_rig():

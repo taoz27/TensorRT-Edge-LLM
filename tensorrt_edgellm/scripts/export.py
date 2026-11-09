@@ -4075,7 +4075,7 @@ def _build_qwen_drive_perception_config(perception_cfg: dict):
 def _export_qwen_drive_perception(model_dir: str, perception_dir: str,
                                   perception_out_dir: str,
                                   dtype: "torch.dtype") -> None:
-    """Export the Qwen-Drive BEV perception stack to its two ONNX engines.
+    """Export the Qwen-Drive BEV perception stack to its single ONNX engine.
 
     Perception weights live in their own sub-directory and config, independent of
     the root safetensors, which carry neither the ``bev_modeling.*`` tensors nor
@@ -5311,8 +5311,8 @@ def main() -> None:
         if os.path.exists(onnx):
             graphs = [onnx]
         else:
-            # Components that ship more than one graph (perception) write one
-            # sub-directory each.
+            # Components that keep their graph in a named sub-directory
+            # (perception) write one sub-directory each.
             graphs = [
                 os.path.join(p_sub, entry, "model.onnx")
                 for entry in sorted(os.listdir(p_sub))

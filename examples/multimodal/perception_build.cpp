@@ -48,10 +48,10 @@ static void printUsage(char const* programName)
     std::cerr << "Options:" << std::endl;
     std::cerr << "  --help        Display this help message" << std::endl;
     std::cerr << "  --onnxDir     Directory containing the perception config.json and the "
-                 "view_transform/ and heads/ ONNX sub-directories. Required."
+                 "perception/ ONNX sub-directory. Required."
               << std::endl;
-    std::cerr << "  --engineDir   Output directory. Engines will be saved to "
-                 "<engineDir>/view_transform.engine and <engineDir>/heads.engine"
+    std::cerr << "  --engineDir   Output directory. The engine will be saved to "
+                 "<engineDir>/perception.engine"
               << std::endl;
     std::cerr << "  --debug       Enable verbose logging" << std::endl;
 }
@@ -130,10 +130,10 @@ int main(int argc, char** argv)
     builder::PerceptionBuilder perceptionBuilder(args.onnxDir, args.engineDir);
     if (!perceptionBuilder.build())
     {
-        LOG_ERROR("Failed to build the Qwen-Drive perception engines.");
+        LOG_ERROR("Failed to build the Qwen-Drive perception engine.");
         return EXIT_FAILURE;
     }
 
-    LOG_INFO("Perception engines built successfully.");
+    LOG_INFO("Perception engine built successfully.");
     return EXIT_SUCCESS;
 }

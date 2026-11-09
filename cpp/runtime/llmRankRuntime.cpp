@@ -690,7 +690,7 @@ void LLMRankRuntime::initializeCommon(ModelArtifacts&& artifacts, std::string co
         // answers a perception request, but one that is present and fails to load is fatal.
         {
             std::string const perceptionDir = multimodalEngineDir + "/perception";
-            if (std::filesystem::exists(std::filesystem::path(perceptionDir) / "view_transform.engine"))
+            if (std::filesystem::exists(std::filesystem::path(perceptionDir) / "perception.engine"))
             {
                 try
                 {

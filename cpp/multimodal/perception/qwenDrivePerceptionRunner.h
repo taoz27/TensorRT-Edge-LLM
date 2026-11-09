@@ -36,7 +36,7 @@ namespace rt
 {
 
 /*!
- * \brief What the exported perception engines were built for, parsed from their config.json.
+ * \brief What the exported perception engine was built for, parsed from its config.json.
  *
  * The geometry block carries the sampling constants the graphs were shaped with; the rest are the head
  * decoding parameters. Neither can be repaired at runtime, so the runner checks both against the engine
@@ -71,20 +71,20 @@ struct QwenDrivePerceptionConfig
 };
 
 /*!
- * \brief Qwen-Drive BEV perception: the view-transform and heads engines plus host-side geometry and decoding.
+ * \brief Qwen-Drive BEV perception: the fused engine plus host-side geometry and decoding.
  *
- * Both engines are fully static, so a frame only changes binding contents: the camera calibration goes
+ * The engine is fully static, so a frame only changes binding contents: the camera calibration goes
  * through \ref perception::buildVoxelPoolInputs and \ref perception::buildHeadsGeometry, the two feature taps
- * are converted from the engines' fp16 to the perception graphs' bf16, and the head outputs are decoded on the
+ * are converted from the engines' fp16 to the perception graph's bf16, and the head outputs are decoded on the
  * host (NMS-free top-k, denormalization, ego-to-lidar) exactly as the reference postprocessor does.
  */
 class QwenDrivePerceptionRunner
 {
 public:
     /*!
-     * \brief Load both engines, parse config.json and allocate every binding buffer.
-     * \param engineDir Directory holding `view_transform.engine`, `heads.engine` and `config.json`.
-     * \param stream CUDA stream used for all transfers and both enqueue calls.
+     * \brief Load the engine, parse config.json and allocate every binding buffer.
+     * \param engineDir Directory holding `perception.engine` and `config.json`.
+     * \param stream CUDA stream used for all transfers and the enqueue call.
      * \throws std::runtime_error on a missing/failed engine load, a malformed config, or an allocation that
      *         disagrees with the engine bindings.
      */
@@ -96,13 +96,11 @@ public:
     QwenDrivePerceptionRunner& operator=(QwenDrivePerceptionRunner const&) = delete;
 
     /*!
-     * \brief Context memory required by the engines.
-     *
-     * The two contexts never run concurrently, so one buffer of this size serves both.
+     * \brief Context memory required by the engine.
      */
     int64_t getRequiredContextMemorySize() const noexcept;
 
-    //! \brief Provide the shared context memory; must be called before infer() if the engines are user-managed.
+    //! \brief Provide the shared context memory; must be called before infer() if the engine is user-managed.
     bool setContextMemory(rt::Tensor& contextMemory);
 
     /*!
@@ -138,11 +136,8 @@ private:
     void applyEngineContract();
 
     /*!
-     * \brief Allocate a device buffer for every binding of one engine, and a pinned host mirror where the host
+     * \brief Allocate a device buffer for every binding of the engine, and a pinned host mirror where the host
      *        supplies or consumes it.
-     *
-     * Bindings shared by both engines (the view-transform outputs that are the heads inputs) keep the buffer
-     * created by the first engine, so the second one reuses it instead of double-allocating.
      */
     void allocateEngine(nvinfer1::ICudaEngine& engine);
 
@@ -190,14 +185,12 @@ private:
     QwenDrivePerceptionConfig mConfig{};
 
     std::unique_ptr<nvinfer1::IRuntime> mRuntime{nullptr};
-    std::unique_ptr<nvinfer1::ICudaEngine> mViewEngine{nullptr};
-    std::unique_ptr<nvinfer1::ICudaEngine> mHeadsEngine{nullptr};
-    //! \brief Aux streams of both contexts, in {view_transform, heads} order; must outlive the contexts.
-    std::array<AuxStreamSet, 2> mAuxStreams{};
-    std::unique_ptr<nvinfer1::IExecutionContext> mViewContext{nullptr};
-    std::unique_ptr<nvinfer1::IExecutionContext> mHeadsContext{nullptr};
+    std::unique_ptr<nvinfer1::ICudaEngine> mEngine{nullptr};
+    //! \brief Aux streams of the context; must outlive it.
+    AuxStreamSet mAuxStreams{};
+    std::unique_ptr<nvinfer1::IExecutionContext> mContext{nullptr};
 
-    //! \brief Engine bindings by name; the shared feature tensors serve both contexts.
+    //! \brief Engine bindings by name.
     std::unordered_map<std::string, rt::Tensor> mDevice;
     //! \brief Pinned host mirrors of the same bindings, filled per frame then uploaded.
     std::unordered_map<std::string, rt::Tensor> mHost;

@@ -29,27 +29,26 @@ namespace trt_edgellm
 namespace builder
 {
 
-//! Builder class for the Qwen-Drive BEV perception engines.
+//! Builder class for the Qwen-Drive BEV perception engine.
 //!
-//! Perception is exported as two independent static-shape graphs, so this builder
-//! produces one engine per component:
-//!   <onnxDir>/view_transform/model.onnx -> <engineDir>/view_transform.engine
-//!   <onnxDir>/heads/model.onnx          -> <engineDir>/heads.engine
-//! The view-transform graph carries the voxel pooling plugin, which is why the
-//! plugin library has to be loaded before the ONNX parser runs.
+//! Perception is exported as one static-shape graph, so this builder produces a
+//! single engine:
+//!   <onnxDir>/perception/model.onnx -> <engineDir>/perception.engine
+//! The graph carries the voxel pooling plugin, which is why the plugin library
+//! has to be loaded before the ONNX parser runs.
 class PerceptionBuilder
 {
 public:
     //! Constructor for PerceptionBuilder.
-    //! @param onnxDir Directory containing config.json and the per-component ONNX sub-directories
-    //! @param engineDir Directory where the engines and the copied config.json are written
+    //! @param onnxDir Directory containing config.json and the perception ONNX sub-directory
+    //! @param engineDir Directory where the engine and the copied config.json are written
     PerceptionBuilder(std::filesystem::path const& onnxDir, std::filesystem::path const& engineDir);
 
     //! Destructor.
     ~PerceptionBuilder() noexcept = default;
 
-    //! Build both perception engines.
-    //! @return true if every component built and the config was copied, false otherwise
+    //! Build the perception engine.
+    //! @return true if the component built and the config was copied, false otherwise
     bool build();
 
 private:

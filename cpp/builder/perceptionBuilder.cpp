@@ -35,9 +35,9 @@ namespace builder
 namespace
 {
 
-//! Perception components, in data-flow order. Each one is a directory under the
-//! ONNX root and becomes <name>.engine under the engine directory.
-std::vector<std::string> const kComponents{"view_transform", "heads"};
+//! The perception graph is a single static-shape engine, so its component name
+//! is both the ONNX sub-directory and the engine file stem.
+std::vector<std::string> const kComponents{"perception"};
 
 } // namespace
 

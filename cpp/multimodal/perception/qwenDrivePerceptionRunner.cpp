@@ -66,7 +66,7 @@ char const* kBBoxPreds = "all_bbox_preds";
 char const* kOccPred = "occ_pred";
 char const* kSegPreds = "seg_preds";
 
-//! \brief Bindings the host prepares for one frame; all of them are uploaded before the view transform runs.
+//! \brief Bindings the host prepares for one frame; all of them are uploaded before the engine runs.
 std::vector<std::string> const& stagedInputs()
 {
     static std::vector<std::string> const names = {kImgVitFeats, kImgLLMFeats, kVoxelCoords, kPointIndices,
@@ -76,7 +76,7 @@ std::vector<std::string> const& stagedInputs()
 }
 
 /*!
- * \brief Outputs the host decodes; the rest stay on device because the other engine consumes them.
+ * \brief Outputs the host decodes; the rest stay on device because nothing on the host reads them.
  */
 bool isDecodedOutput(std::string const& name)
 {
@@ -357,26 +357,18 @@ QwenDrivePerceptionRunner::QwenDrivePerceptionRunner(std::string const& engineDi
 
     mRuntime = std::unique_ptr<nvinfer1::IRuntime>(nvinfer1::createInferRuntime(gLogger));
     ELLM_CHECK(mRuntime, "Failed to create TensorRT runtime");
-    mViewEngine = deserializeCudaEngineFromFile(*mRuntime, engineDir + "/view_transform.engine");
-    mHeadsEngine = deserializeCudaEngineFromFile(*mRuntime, engineDir + "/heads.engine");
+    mEngine = deserializeCudaEngineFromFile(*mRuntime, engineDir + "/perception.engine");
 
-    mViewContext = std::unique_ptr<nvinfer1::IExecutionContext>(
-        mViewEngine->createExecutionContext(nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
-    mHeadsContext = std::unique_ptr<nvinfer1::IExecutionContext>(
-        mHeadsEngine->createExecutionContext(nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
-    ELLM_CHECK(mViewContext && mHeadsContext, "Failed to create the perception execution contexts");
-    ELLM_CHECK(
-        mViewContext->setOptimizationProfileAsync(0, stream) && mHeadsContext->setOptimizationProfileAsync(0, stream),
-        "Failed to set the perception optimization profile");
-    setNonBlockingAuxStreams(mViewContext.get(), mViewEngine.get(), mAuxStreams[0]);
-    setNonBlockingAuxStreams(mHeadsContext.get(), mHeadsEngine.get(), mAuxStreams[1]);
+    mContext = std::unique_ptr<nvinfer1::IExecutionContext>(
+        mEngine->createExecutionContext(nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
+    ELLM_CHECK(mContext, "Failed to create the perception execution context");
+    ELLM_CHECK(mContext->setOptimizationProfileAsync(0, stream), "Failed to set the perception optimization profile");
+    setNonBlockingAuxStreams(mContext.get(), mEngine.get(), mAuxStreams);
 
     parseModelConfig(engineDir + "/config.json");
     applyEngineContract();
-    allocateEngine(*mViewEngine);
-    allocateEngine(*mHeadsEngine);
-    ELLM_CHECK(bindEngine(*mViewContext, *mViewEngine) && bindEngine(*mHeadsContext, *mHeadsEngine),
-        "Failed to bind the perception engine tensors");
+    allocateEngine(*mEngine);
+    ELLM_CHECK(bindEngine(*mContext, *mEngine), "Failed to bind the perception engine tensors");
 
     CUDA_CHECK(cudaStreamSynchronize(stream));
     LOG_INFO("Qwen-Drive perception runner ready: %d cameras, %d pooling points", mConfig.numCameras,
@@ -385,9 +377,7 @@ QwenDrivePerceptionRunner::QwenDrivePerceptionRunner(std::string const& engineDi
 
 int64_t QwenDrivePerceptionRunner::getRequiredContextMemorySize() const noexcept
 {
-    int64_t const view = mViewEngine ? mViewEngine->getDeviceMemorySizeV2() : 0;
-    int64_t const heads = mHeadsEngine ? mHeadsEngine->getDeviceMemorySizeV2() : 0;
-    return std::max(view, heads);
+    return mEngine ? mEngine->getDeviceMemorySizeV2() : 0;
 }
 
 bool QwenDrivePerceptionRunner::setContextMemory(rt::Tensor& sharedContextMemory)
@@ -395,13 +385,11 @@ bool QwenDrivePerceptionRunner::setContextMemory(rt::Tensor& sharedContextMemory
     int64_t const requiredSize = getRequiredContextMemorySize();
     if (sharedContextMemory.getMemoryCapacity() < requiredSize)
     {
-        LOG_ERROR("Shared context memory (%lld bytes) is smaller than the perception engines require (%lld bytes)",
+        LOG_ERROR("Shared context memory (%lld bytes) is smaller than the perception engine requires (%lld bytes)",
             static_cast<long long>(sharedContextMemory.getMemoryCapacity()), static_cast<long long>(requiredSize));
         return false;
     }
-    // Only one context is ever in flight, so both may claim the whole buffer.
-    mViewContext->setDeviceMemoryV2(sharedContextMemory.rawPointer(), sharedContextMemory.getMemoryCapacity());
-    mHeadsContext->setDeviceMemoryV2(sharedContextMemory.rawPointer(), sharedContextMemory.getMemoryCapacity());
+    mContext->setDeviceMemoryV2(sharedContextMemory.rawPointer(), sharedContextMemory.getMemoryCapacity());
     return true;
 }
 
@@ -459,18 +447,18 @@ void QwenDrivePerceptionRunner::parseModelConfig(std::string const& configPath)
 void QwenDrivePerceptionRunner::applyEngineContract()
 {
     auto& geometry = mConfig.geometry;
-    nvinfer1::Dims const vit = staticShape(*mViewEngine, kImgVitFeats, "view_transform");
-    nvinfer1::Dims const llm = staticShape(*mViewEngine, kImgLLMFeats, "view_transform");
-    nvinfer1::Dims const coords = staticShape(*mViewEngine, kVoxelCoords, "view_transform");
-    nvinfer1::Dims const ref2D = staticShape(*mHeadsEngine, kRef2D, "heads");
-    nvinfer1::Dims const refCam = staticShape(*mHeadsEngine, kReferencePointsCam, "heads");
-    nvinfer1::Dims const gather = staticShape(*mHeadsEngine, kScaGatherIndices, "heads");
-    nvinfer1::Dims const occGrid = staticShape(*mHeadsEngine, kOccGrid, "heads");
+    nvinfer1::Dims const vit = staticShape(*mEngine, kImgVitFeats, "perception");
+    nvinfer1::Dims const llm = staticShape(*mEngine, kImgLLMFeats, "perception");
+    nvinfer1::Dims const coords = staticShape(*mEngine, kVoxelCoords, "perception");
+    nvinfer1::Dims const ref2D = staticShape(*mEngine, kRef2D, "perception");
+    nvinfer1::Dims const refCam = staticShape(*mEngine, kReferencePointsCam, "perception");
+    nvinfer1::Dims const gather = staticShape(*mEngine, kScaGatherIndices, "perception");
+    nvinfer1::Dims const occGrid = staticShape(*mEngine, kOccGrid, "perception");
 
     auto require = [](bool condition, std::string const& what) {
         if (!condition)
         {
-            throw std::runtime_error("config.json and the engines disagree on " + what);
+            throw std::runtime_error("config.json and the engine disagree on " + what);
         }
     };
     require(vit.nbDims == 4 && llm.nbDims == 4 && coords.nbDims == 2 && ref2D.nbDims == 2 && refCam.nbDims == 4
@@ -665,7 +653,7 @@ void QwenDrivePerceptionRunner::prepareInputs(perception::CameraCalibration cons
     {
         throw std::runtime_error("hidden_states must be a [rows, hidden] matrix");
     }
-    nvinfer1::Dims const llmBinding = mViewEngine->getTensorShape(kImgLLMFeats);
+    nvinfer1::Dims const llmBinding = mEngine->getTensorShape(kImgLLMFeats);
     if (hiddenDims.d[1] != llmBinding.d[3])
     {
         throw std::runtime_error("hidden_states has " + std::to_string(hiddenDims.d[1])
@@ -790,7 +778,7 @@ bool QwenDrivePerceptionRunner::infer(perception::CameraCalibration const& calib
     {
         upload(name);
     }
-    if (!mViewContext->enqueueV3(mStream) || !mHeadsContext->enqueueV3(mStream))
+    if (!mContext->enqueueV3(mStream))
     {
         LOG_ERROR("Qwen-Drive perception enqueueV3 failed");
         return false;
