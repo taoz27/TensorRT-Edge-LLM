@@ -19,6 +19,8 @@
 #include "common/checkMacros.h"
 #include "common/logger.h"
 #include "common/trtUtils.h"
+#include "profiling/metrics.h"
+#include "profiling/timer.h"
 
 #include <NvInferRuntime.h>
 #include <algorithm>
@@ -771,6 +773,9 @@ bool QwenDrivePerceptionRunner::infer(perception::CameraCalibration const& calib
         return false;
     }
 
+    // Perception runs between prefill and the first decode step, so without its own stage its cost would be
+    // attributed to llm_generation.
+    TIME_STAGE(metrics::StageNames::kPERCEPTION_INFERENCE, mStream);
     try
     {
         prepareInputs(calibration, target, patchFeatures, hiddenStates, imageTokenPositions);

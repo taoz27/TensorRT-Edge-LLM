@@ -67,6 +67,8 @@ inline std::string const kCODEPREDICTOR_GENERATION
     = "codepredictor_generation";                                //!< CodePredictor generation loop (per-frame)
 inline std::string const kTALKER_PREFILL = "talker_prefill";     //!< Talker prefill stage (single-shot)
 inline std::string const kACTION_INFERENCE = "action_inference"; //!< Action head trajectory sampling stage
+inline std::string const kPERCEPTION_INFERENCE
+    = "perception_inference"; //!< BEV perception (view transform + heads) stage
 } // namespace StageNames
 
 /*!
