@@ -20,6 +20,7 @@
 #include "common/trtUtils.h"
 #include "memoryMonitor.h"
 #include "profileFormatter.h"
+#include "profiling/layerProfiler.h"
 #include "profiling/metrics.h"
 #include "profiling/nvtx_wrapper.h"
 #include "profiling/timer.h"
@@ -58,7 +59,9 @@ enum ActionInferenceOptionId : int
     NOISE_SEED = 912,
     CHECKPOINT_DIR = 913,
     NOISE_DUMP_PATH = 914,
-    PERCEPTION_DUMP_DIR = 915
+    PERCEPTION_DUMP_DIR = 915,
+    ENCODER_CACHE_BUDGET_BYTES = 916,
+    ENABLE_LAYER_PROFILE = 917
 };
 
 struct ActionInferenceArgs
@@ -82,6 +85,10 @@ struct ActionInferenceArgs
     std::string noiseDumpPath{""};
     //! \brief Directory for the raw BEV perception lattices (occupancy / map), which are too large for JSON.
     std::string perceptionDumpDir{""};
+    //! \brief ViT/audio encoder output cache budget; zero disables the cache so every request runs the encoder.
+    int64_t encoderCacheBudgetBytes{256LL * 1024 * 1024};
+    //! \brief Collect TensorRT per-layer timings and write them next to --profileOutputFile.
+    bool enableLayerProfile{false};
 };
 
 void printUsage(char const* programName)
@@ -90,7 +97,8 @@ void printUsage(char const* programName)
               << " [--help] [--engineDir=<path>] [--multimodalEngineDir=<path>] [--inputFile=<path>] "
                  "[--checkpointDir=<path>] "
                  "[--outputFile=<path>] [--dumpProfile] [--profileOutputFile=<path>] [--warmup=<number>] [--debug] "
-                 "[--dumpOutput] [--batchSize=<number>] [--maxGenerateLength=<number>] [--noiseSeed=<number>]"
+                 "[--dumpOutput] [--batchSize=<number>] [--maxGenerateLength=<number>] [--noiseSeed=<number>] "
+                 "[--enableLayerProfile]"
               << std::endl;
     std::cerr << "Alpamayo VLM + action expert inference (no Eagle speculative decoding)." << std::endl;
     std::cerr << "Options:" << std::endl;
@@ -115,6 +123,12 @@ void printUsage(char const* programName)
               << std::endl;
     std::cerr << "  --noiseDumpPath           Binary file to append the Qwen-Drive planner noise draws to" << std::endl;
     std::cerr << "  --perceptionDumpDir       Directory for the raw BEV perception occupancy/map lattices" << std::endl;
+    std::cerr << "  --encoderCacheBudgetBytes ViT/audio encoder output cache budget in bytes (default: 268435456, 0 "
+                 "disables)"
+              << std::endl;
+    std::cerr << "  --enableLayerProfile      Write the TensorRT per-layer timing table to "
+                 "--profileOutputFile.layer.txt (slows inference)"
+              << std::endl;
 }
 
 bool parseActionInferenceArgs(
@@ -135,7 +149,9 @@ bool parseActionInferenceArgs(
         {"maxGenerateLength", required_argument, 0, ActionInferenceOptionId::MAX_GENERATE_LENGTH},
         {"noiseSeed", required_argument, 0, ActionInferenceOptionId::NOISE_SEED},
         {"noiseDumpPath", required_argument, 0, ActionInferenceOptionId::NOISE_DUMP_PATH},
-        {"perceptionDumpDir", required_argument, 0, ActionInferenceOptionId::PERCEPTION_DUMP_DIR}, {0, 0, 0, 0}};
+        {"perceptionDumpDir", required_argument, 0, ActionInferenceOptionId::PERCEPTION_DUMP_DIR},
+        {"encoderCacheBudgetBytes", required_argument, 0, ActionInferenceOptionId::ENCODER_CACHE_BUDGET_BYTES},
+        {"enableLayerProfile", no_argument, 0, ActionInferenceOptionId::ENABLE_LAYER_PROFILE}, {0, 0, 0, 0}};
 
     int opt;
     while ((opt = getopt_long(argc, argv, "", inferenceOptions, nullptr)) != -1)
@@ -151,6 +167,7 @@ bool parseActionInferenceArgs(
         case ActionInferenceOptionId::DEBUG: args.debug = true; break;
         case ActionInferenceOptionId::DUMP_PROFILE: args.dumpProfile = true; break;
         case ActionInferenceOptionId::PROFILE_OUTPUT_FILE: args.profileOutputFile = optarg; break;
+        case ActionInferenceOptionId::ENABLE_LAYER_PROFILE: args.enableLayerProfile = true; break;
         case ActionInferenceOptionId::WARMUP:
             try
             {
@@ -213,6 +230,22 @@ bool parseActionInferenceArgs(
             }
             break;
         case ActionInferenceOptionId::NOISE_DUMP_PATH: args.noiseDumpPath = optarg; break;
+        case ActionInferenceOptionId::ENCODER_CACHE_BUDGET_BYTES:
+            try
+            {
+                args.encoderCacheBudgetBytes = std::stoll(optarg);
+                if (args.encoderCacheBudgetBytes < 0)
+                {
+                    LOG_ERROR("Invalid encoderCacheBudgetBytes value: %s (must be non-negative)", optarg);
+                    return false;
+                }
+            }
+            catch (std::exception const& e)
+            {
+                LOG_ERROR("Invalid encoderCacheBudgetBytes value: %s", optarg);
+                return false;
+            }
+            break;
         default: return false;
         }
     }
@@ -256,6 +289,16 @@ bool parseActionInferenceArgs(
     if (args.dumpProfile)
     {
         LOG_INFO("Profile dumping to console is enabled");
+    }
+
+    if (args.enableLayerProfile)
+    {
+        if (args.profileOutputFile.empty())
+        {
+            LOG_ERROR("--enableLayerProfile requires --profileOutputFile");
+            return false;
+        }
+        LOG_INFO("Per-layer profiling enabled, table will be written to %s.layer.txt", args.profileOutputFile.c_str());
     }
 
     if (args.warmup > 0)
@@ -745,8 +788,10 @@ int main(int argc, char* argv[])
 
     try
     {
-        llmInferenceRuntime = std::make_unique<rt::LLMInferenceRuntime>(args.engineDir, args.multimodalEngineDir,
-            loraWeightsMap, stream, rt::ContextCacheConfig{}, args.checkpointDir);
+        rt::ContextCacheConfig contextCacheConfig{};
+        contextCacheConfig.encoderEmbeddingCacheBudgetBytes = args.encoderCacheBudgetBytes;
+        llmInferenceRuntime = std::make_unique<rt::LLMInferenceRuntime>(
+            args.engineDir, args.multimodalEngineDir, loraWeightsMap, stream, contextCacheConfig, args.checkpointDir);
     }
     catch (std::exception const& e)
     {
@@ -789,6 +834,11 @@ int main(int argc, char* argv[])
     if (profilerEnabled)
     {
         setProfilingEnabled(true);
+    }
+
+    if (args.enableLayerProfile)
+    {
+        layerProfiler::enableLayerProfilers();
     }
 
     // Structure to collect all responses for JSON export
@@ -987,6 +1037,25 @@ int main(int argc, char* argv[])
         // Stop memory monitoring for examples
         setProfilingEnabled(false);
         memoryMonitor.stop();
+    }
+
+    if (args.enableLayerProfile)
+    {
+        // The table must be rendered before disableLayerProfilers(): outputLayerProfiles() skips the
+        // dump when the singleton is already disabled.
+        std::string const layerOutputPath = args.profileOutputFile + ".layer.txt";
+        std::ofstream layerFile(layerOutputPath);
+        if (layerFile.is_open())
+        {
+            outputLayerProfiles(layerFile, true);
+            layerFile.close();
+            LOG_INFO("Layer profile table exported to: %s", layerOutputPath.c_str());
+        }
+        else
+        {
+            LOG_ERROR("Failed to open layer profile output file: %s", layerOutputPath.c_str());
+        }
+        layerProfiler::disableLayerProfilers();
     }
 
     if (args.dumpProfile)

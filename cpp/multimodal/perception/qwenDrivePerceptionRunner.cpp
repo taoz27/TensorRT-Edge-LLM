@@ -19,7 +19,9 @@
 #include "common/checkMacros.h"
 #include "common/logger.h"
 #include "common/trtUtils.h"
+#include "profiling/layerProfiler.h"
 #include "profiling/metrics.h"
+#include "profiling/nvtx_wrapper.h"
 #include "profiling/timer.h"
 
 #include <NvInferRuntime.h>
@@ -362,6 +364,8 @@ QwenDrivePerceptionRunner::QwenDrivePerceptionRunner(std::string const& engineDi
     mContext = std::unique_ptr<nvinfer1::IExecutionContext>(
         mEngine->createExecutionContext(nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
     ELLM_CHECK(mContext, "Failed to create the perception execution context");
+    // Layer timings are only recorded while the shared singleton is enabled by the caller.
+    mContext->setProfiler(&layerProfiler::LayerProfiler::getInstance());
     ELLM_CHECK(mContext->setOptimizationProfileAsync(0, stream), "Failed to set the perception optimization profile");
     setNonBlockingAuxStreams(mContext.get(), mEngine.get(), mAuxStreams);
 
@@ -762,7 +766,8 @@ bool QwenDrivePerceptionRunner::infer(perception::CameraCalibration const& calib
     }
 
     // Perception runs between prefill and the first decode step, so without its own stage its cost would be
-    // attributed to llm_generation.
+    // attributed to llm_generation. The NVTX range gives nsys a window to cut the kernel timeline on.
+    NVTX_SCOPED_RANGE(nvtx_perception, "QWEN_DRIVE_PERCEPTION", nvtx_colors::BLUE);
     TIME_STAGE(metrics::StageNames::kPERCEPTION_INFERENCE, mStream);
     try
     {

@@ -23,6 +23,7 @@
 #include "common/trtUtils.h"
 #include "kernels/kvCacheUtilKernels/kvCacheUtilsKernels.h"
 #include "kernels/posEncoding/initializeCosSinCache.h"
+#include "profiling/layerProfiler.h"
 #include "profiling/metrics.h"
 #include "profiling/nvtx_wrapper.h"
 #include "profiling/timer.h"
@@ -224,6 +225,8 @@ QwenDriveActionRunner::QwenDriveActionRunner(std::string const& engineDir, std::
     mContext = std::unique_ptr<IExecutionContext>(
         mEngine->createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED));
     ELLM_CHECK(mContext, "Failed to create execution context");
+    // Layer timings are only recorded while the shared singleton is enabled by the caller.
+    mContext->setProfiler(&layerProfiler::LayerProfiler::getInstance());
 
     bool const profileSet = mContext->setOptimizationProfileAsync(0, stream);
     ELLM_CHECK(profileSet, "Failed to set optimization profile");
