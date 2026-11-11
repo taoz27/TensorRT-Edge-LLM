@@ -322,6 +322,11 @@ class QwenDrivePlanner(nn.Module):
         dtype = self.dtype
         scene_k_caches = scene_caches[:self.num_kv_sources]
         scene_v_caches = scene_caches[self.num_kv_sources:]
+        # Scene caches arrive in the deployment's kv_cache_dtype (fp16);
+        # promote them here so the joint-attention concat and GEMMs stay in
+        # the compute dtype instead of type-promoting to fp32.
+        scene_k_caches = [cache.to(dtype) for cache in scene_k_caches]
+        scene_v_caches = [cache.to(dtype) for cache in scene_v_caches]
         bsz = noise_trajectory.shape[0]
         q_len = self.n_waypoints
 
@@ -464,6 +469,11 @@ class QwenDrivePlanner(nn.Module):
 
         cache_shape = (B, cfg.num_key_value_heads, max_kv_cache_capacity,
                        cfg.head_dim)
+        # The runtime gathers scene K/V straight out of the LLM's paged KV
+        # pool, so the graph inputs carry the deployment's kv_cache_dtype
+        # (fp16), not the planner's compute dtype. forward() casts them to
+        # the compute dtype at entry; declaring them fp16 here keeps the
+        # binding contract aligned with the fp16 buffer the runner feeds.
         scene_caches = [
             torch.randn(cache_shape, device=device, dtype=torch.float16)
             for _ in range(2 * n_kv_sources)

@@ -695,12 +695,13 @@ def _decompose_rotary_embedding(graph, node):
 def _decompose_joint_attention(graph, node):
     """trt::Attention(q, k, v, mask) + attrs(is_causal, scale) -> GQA matmul path.
 
-    All matmul math runs in fp32: TRT strongly-typed MatMul/ElementWise demand
-    uniform input dtypes, and the deployed bf16 graph feeds attention bf16
-    q/mask with fp32 k/v (scene KV is promoted before the concat). Each input
-    is promoted to fp32 only when its own dtype differs, and the fp32 result
-    is cast back to the node's original output dtype. In an all-fp32 graph
-    this adds no casts at all.
+    The matmul path runs in the query's dtype instead of a fixed fp32: the
+    deployed bf16 graph then keeps bf16 tensor-core throughput (2x the TF32
+    rate on Thor) and matches the SDPA numerics the planner was trained with,
+    while an fp32 export stays fp32 unchanged. Strongly-typed TRT demands
+    uniform MatMul/ElementWise input dtypes, so each input is cast only when
+    its own dtype differs, and the result is cast back to the node's original
+    output dtype. In an all-bf16 graph this adds no casts at all.
     """
     add = _gs_add_node(graph)
     q, k, v, mask = node.inputs
@@ -720,17 +721,21 @@ def _decompose_joint_attention(graph, node):
 
     out_enum = _gs_onnx_dtype(out.dtype if out.dtype is not None else q.dtype)
 
-    def as_f32(t, tag):
-        if _gs_onnx_dtype(t.dtype) == onnx.TensorProto.FLOAT:
+    compute_enum = _gs_onnx_dtype(q.dtype)
+    if compute_enum is None:
+        compute_enum = out_enum if out_enum is not None else onnx.TensorProto.FLOAT
+
+    def as_compute(t, tag):
+        if _gs_onnx_dtype(t.dtype) == compute_enum:
             return t
-        promoted = add("Cast", f"{node.name}_{tag}32", [t], [var()],
-                       {"to": onnx.TensorProto.FLOAT})
+        promoted = add("Cast", f"{node.name}_{tag}c", [t], [var()],
+                       {"to": compute_enum})
         return promoted.outputs[0]
 
-    q32 = as_f32(q, "q")
-    mask32 = as_f32(mask, "mask")
-    k_in = as_f32(k, "k")
-    v_in = as_f32(v, "v")
+    q_c = as_compute(q, "q")
+    mask_c = as_compute(mask, "m")
+    k_in = as_compute(k, "k")
+    v_in = as_compute(v, "v")
 
     assert isinstance(q.shape[1], int) and isinstance(k.shape[1], int), \
         "attention head counts must be static"
@@ -767,16 +772,27 @@ def _decompose_joint_attention(graph, node):
 
     k_t = add("Transpose", f"{node.name}_kt", [k16.outputs[0]], [var()],
               {"perm": [0, 1, 3, 2]})
-    scores = add("MatMul", f"{node.name}_scores", [q32, k_t.outputs[0]],
+    scores = add("MatMul", f"{node.name}_scores", [q_c, k_t.outputs[0]],
                  [var()])
-    scaled = add(
-        "Mul", f"{node.name}_scale",
-        [scores.outputs[0], const([scale], np.float32)], [var()])
-    masked = add("Add", f"{node.name}_mask", [scaled.outputs[0], mask32],
+    scale_dtype = {
+        onnx.TensorProto.FLOAT: np.float32,
+        onnx.TensorProto.FLOAT16: np.float16,
+    }.get(compute_enum)
+    if scale_dtype is not None:
+        scale_const = const([scale], scale_dtype)
+    else:
+        # numpy has no bfloat16; onnx serializes it through ml_dtypes.
+        import ml_dtypes
+        scale_const = gs.Constant(node.name + "_scale",
+                                  values=np.asarray([scale],
+                                                    dtype=ml_dtypes.bfloat16))
+    scaled = add("Mul", f"{node.name}_scale",
+                 [scores.outputs[0], scale_const], [var()])
+    masked = add("Add", f"{node.name}_mask", [scaled.outputs[0], mask_c],
                  [var()])
     probs = add("Softmax", f"{node.name}_softmax", [masked.outputs[0]],
                 [var()], {"axis": -1})
-    if out_enum is not None and out_enum != onnx.TensorProto.FLOAT:
+    if out_enum is not None and out_enum != compute_enum:
         result = add("MatMul", f"{node.name}_out",
                      [probs.outputs[0], v16.outputs[0]], [var()])
         add("Cast", f"{node.name}_outcast", [result.outputs[0]], [out],
@@ -796,9 +812,9 @@ def _decompose_qwen_drive_trt_native_ops(model_path: str,
     for ``trt::RotaryEmbedding`` (it falls back to plugin lookup and fails)
     and the native ``trt::Attention`` importer asserts once a graph holds
     more than one attention node. The planner emits 2*L RotaryEmbedding plus
-    L Attention nodes, so both are decomposed with core ops. The bf16 graph
-    promotes attention math to fp32 because strongly-typed TRT requires
-    uniform MatMul/ElementWise input types.
+    L Attention nodes, so both are decomposed with core ops. The decomposed
+    attention keeps the query's dtype (bf16 in the deployed graph), so the
+    GQA matmuls run on bf16 tensor cores instead of TF32.
     """
     model = onnx.load(model_path, load_external_data=False)
     graph = gs.import_onnx(model)
