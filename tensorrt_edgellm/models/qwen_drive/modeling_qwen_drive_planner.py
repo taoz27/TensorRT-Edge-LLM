@@ -242,9 +242,12 @@ class PlannerLayer(nn.Module):
         x = self.post_attention_layernorm(hidden_states) * (
             1 + scale_ffn) + shift_ffn
         swiglu_gate, swiglu_up = self.gate_up_proj(x).chunk(2, dim=-1)
-        swiglu = F.silu(swiglu_gate.float()) * swiglu_up.float()
-        out = F.linear(swiglu, self.down_proj.weight.float())
-        return (residual.float() + (1 + gate_ffn.float()) * out).to(
+        # FFN GEMM path in bf16 (matches the official expert's pure-bf16 FFN);
+        # only the gated-residual accumulation above stays fp32 for the 1e10
+        # residual outlier.
+        swiglu = F.silu(swiglu_gate) * swiglu_up
+        out = self.down_proj(swiglu)
+        return (residual.float() + (1 + gate_ffn.float()) * out.float()).to(
             residual.dtype)
 
 
