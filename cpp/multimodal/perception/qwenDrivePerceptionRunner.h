@@ -74,9 +74,10 @@ struct QwenDrivePerceptionConfig
  * \brief Qwen-Drive BEV perception: the fused engine plus host-side geometry and decoding.
  *
  * The engine is fully static, so a frame only changes binding contents: the camera calibration goes
- * through \ref perception::buildVoxelPoolInputs and \ref perception::buildHeadsGeometry, the two feature taps
- * are converted from the engines' fp16 to the perception graph's bf16, and the head outputs are decoded on the
- * host (NMS-free top-k, denormalization, ego-to-lidar) exactly as the reference postprocessor does.
+ * through \ref perception::buildVoxelPoolInputs and \ref perception::buildHeadsGeometry once per rig, the two
+ * feature taps are converted from the engines' fp16 to the perception graph's bf16 on device for every frame, and
+ * the head outputs are decoded on the host (NMS-free top-k, denormalization, ego-to-lidar) exactly as the
+ * reference postprocessor does.
  */
 class QwenDrivePerceptionRunner
 {
@@ -147,28 +148,31 @@ private:
     //! \brief Copy the host mirror of one binding to its device buffer.
     void upload(std::string const& name);
 
-    //! \brief Ensure the half-precision hidden-state staging covers \p elements values.
-    void ensureHiddenStage(int64_t elements);
-
     /*!
-     * \brief Stage one feature tap into the host mirror of \p binding and upload it.
-     *
-     * The visual and LLM engines emit half precision while the perception graphs were exported in bfloat16, so a
-     * half tap is read back and rounded in the mirror before the single upload. A bfloat16 tap is copied over.
-     * \throw std::runtime_error on a shape mismatch or an unsupported tap precision.
+     * \brief Convert the visual patch tap into its binding on device.
+     * \throw std::runtime_error on a shape mismatch, an unsupported tap precision or a grid that does not
+     *        divide into the merge blocks the vision engine emitted.
      */
-    void stageTap(rt::Tensor const& tap, std::string const& binding);
+    void stageVisionTap(rt::Tensor const& patchFeatures);
 
     /*!
-     * \brief Rewrite the visual patch mirror from the ViT's merge-block row order to (row, column) raster order.
-     *
-     * The vision engine returns patches grouped as the merge blocks the LLM consumes, while the view transform
-     * was exported against the reference tap, which is a plain per-camera grid.
+     * \brief Gather the image-token rows of the LLM hidden states into their binding on device.
+     * \throw std::runtime_error when the positions or the tap disagree with the engine contract.
      */
-    void unblockVisionTap(rt::Tensor& mirror);
+    void stageHiddenStateTap(rt::Tensor const& hiddenStates, std::vector<int64_t> const& imageTokenPositions);
 
     /*!
-     * \brief Fill every host binding from one frame's calibration and feature taps.
+     * \brief Derive the rig inputs (frustum unprojection, BEV projection, rebatch tables, resampling grids) into
+     *        their host mirrors and upload them.
+     *
+     * Every value is a function of the calibration and the occupancy target only, so \ref prepareInputs calls this
+     * once per rig instead of once per frame.
+     * \throw std::runtime_error when the calibration disagrees with the engine contract.
+     */
+    void prepareGeometry(perception::CameraCalibration const& calibration, perception::OccTarget target);
+
+    /*!
+     * \brief Fill the frame bindings from one frame's feature taps.
      * \throw std::runtime_error when the calibration or a tap disagrees with the engine contract.
      */
     void prepareInputs(perception::CameraCalibration const& calibration, perception::OccTarget target,
@@ -192,13 +196,17 @@ private:
 
     //! \brief Engine bindings by name.
     std::unordered_map<std::string, rt::Tensor> mDevice;
-    //! \brief Pinned host mirrors of the same bindings, filled per frame then uploaded.
+    //! \brief Pinned host mirrors of the bindings the host fills and decodes; the feature taps live only on device.
     std::unordered_map<std::string, rt::Tensor> mHost;
+    //! \brief Hash of the calibration and occupancy target the uploaded rig inputs were derived from.
+    uint64_t mGeometryKey{0};
+    //! \brief Whether the rig inputs of \ref mGeometryKey are resident on the device.
+    bool mGeometryBuilt{false};
 
-    //! \brief fp16 hidden-state window covering the image tokens of the current prompt.
-    rt::Tensor mHiddenStage;
-    //! \brief Scratch holding the visual tap while its rows are rewritten to raster order.
-    rt::Tensor mVitStage;
+    //! \brief Pinned staging of the image-token row indices of the current prompt.
+    rt::Tensor mImageTokenRowsHost;
+    //! \brief Device copy of the same rows, read by the gather kernel.
+    rt::Tensor mImageTokenRows;
 };
 
 } // namespace rt

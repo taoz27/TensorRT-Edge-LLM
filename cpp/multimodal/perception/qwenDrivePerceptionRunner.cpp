@@ -19,6 +19,7 @@
 #include "common/checkMacros.h"
 #include "common/logger.h"
 #include "common/trtUtils.h"
+#include "kernels/preprocessKernels/perceptionTapKernels.h"
 #include "profiling/layerProfiler.h"
 #include "profiling/metrics.h"
 #include "profiling/nvtx_wrapper.h"
@@ -68,13 +69,43 @@ char const* kBBoxPreds = "all_bbox_preds";
 char const* kOccPred = "occ_pred";
 char const* kSegPreds = "seg_preds";
 
-//! \brief Bindings the host prepares for one frame; all of them are uploaded before the engine runs.
-std::vector<std::string> const& stagedInputs()
+//! \brief Bindings the rig alone decides; they stay on the device until the calibration or the target changes.
+std::vector<std::string> const& geometryInputs()
 {
-    static std::vector<std::string> const names = {kImgVitFeats, kImgLLMFeats, kVoxelCoords, kPointIndices,
-        kSortIndices, kIntervalStarts, kIntervalLengths, kRef2D, kReferencePointsCam, kScaGatherIndices, kScaGatherMask,
-        kScaScatterIndices, kScaNormalize, kOccGrid, kMapGrid};
+    static std::vector<std::string> const names
+        = {kVoxelCoords, kPointIndices, kSortIndices, kIntervalStarts, kIntervalLengths, kRef2D, kReferencePointsCam,
+            kScaGatherIndices, kScaGatherMask, kScaScatterIndices, kScaNormalize, kOccGrid, kMapGrid};
     return names;
+}
+
+//! \brief Bindings that carry image content; they are rewritten on device for every frame.
+bool isFrameTap(std::string const& name)
+{
+    return name == kImgVitFeats || name == kImgLLMFeats;
+}
+
+uint64_t hashBytes(void const* data, size_t bytes, uint64_t seed)
+{
+    uint64_t hash = seed;
+    auto const* first = static_cast<unsigned char const*>(data);
+    for (size_t i = 0; i < bytes; ++i)
+    {
+        hash ^= first[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+//! \brief FNV-1a over every input the geometry precompute reads.
+uint64_t geometryKey(perception::CameraCalibration const& calibration, perception::OccTarget target)
+{
+    uint64_t hash = 14695981039346656037ULL;
+    hash = hashBytes(calibration.lidar2Img.data(), calibration.lidar2Img.size() * sizeof(float), hash);
+    hash = hashBytes(calibration.lidar2Ego.data(), calibration.lidar2Ego.size() * sizeof(float), hash);
+    hash = hashBytes(&calibration.imageHeight, sizeof(calibration.imageHeight), hash);
+    hash = hashBytes(&calibration.imageWidth, sizeof(calibration.imageWidth), hash);
+    int32_t const targetValue = static_cast<int32_t>(target);
+    return hashBytes(&targetValue, sizeof(targetValue), hash);
 }
 
 /*!
@@ -135,13 +166,6 @@ void fillBinding(rt::Tensor& mirror, std::string const& name, std::vector<T> con
     }
 }
 
-//! \brief IEEE-754 binary16 value widened to float32.
-float halfToFloat(uint16_t bits)
-{
-    __half_raw const raw{bits};
-    return __half2float(half(raw));
-}
-
 //! \brief IEEE-754 bfloat16 value widened to float32.
 float bfloat16ToFloat(uint16_t bits)
 {
@@ -151,21 +175,17 @@ float bfloat16ToFloat(uint16_t bits)
     return value;
 }
 
-/*!
- * \brief Reinterpret the half-precision contents of \p data as bfloat16, rounding in place.
- *
- * Both formats are two bytes wide, so the mirror can hold the half bit patterns until they are narrowed to the
- * eight mantissa bits the perception graphs were exported with.
- */
-void convertHalfToBfloat16(void* data, int64_t elements)
+//! \brief Reject a feature tap the device conversion cannot consume.
+void checkTapType(rt::Tensor const& tap, std::string const& what)
 {
-    uint16_t* raw = static_cast<uint16_t*>(data);
-    for (int64_t i = 0; i < elements; ++i)
+    if (tap.getDeviceType() != rt::DeviceType::kGPU)
     {
-        float const rounded = perception::roundToBf16(halfToFloat(raw[i]));
-        uint32_t wide = 0;
-        std::memcpy(&wide, &rounded, sizeof(wide));
-        raw[i] = static_cast<uint16_t>(wide >> 16);
+        throw std::runtime_error(what + " must be a GPU tensor");
+    }
+    if (tap.getDataType() != nvinfer1::DataType::kHALF && tap.getDataType() != nvinfer1::DataType::kBF16)
+    {
+        throw std::runtime_error(
+            what + " is " + getDataTypeString(tap.getDataType()) + ", expected FLOAT16 or BFLOAT16");
     }
 }
 
@@ -477,6 +497,7 @@ void QwenDrivePerceptionRunner::applyEngineContract()
     require(geometry.occPillarH == occGrid.d[1] && occGrid.d[4] == 3, "the occupancy pillar count");
     require(mConfig.detCodeSize == 10 && mConfig.occNumClasses <= 255 && mConfig.mapNumClasses <= 255,
         "the detection code layout");
+    require(vit.d[1] % llm.d[1] == 0 && vit.d[2] % llm.d[2] == 0, "the merge block of the patch grid");
 
     mConfig.vitGridHeight = vit.d[1];
     mConfig.vitGridWidth = vit.d[2];
@@ -505,7 +526,7 @@ void QwenDrivePerceptionRunner::allocateEngine(nvinfer1::ICudaEngine& engine)
         nvinfer1::DataType const type = engine.getTensorDataType(name.c_str());
         std::string const label = "QwenDrivePerceptionRunner::" + name;
         mDevice.try_emplace(name, rt::Coords(dims), rt::DeviceType::kGPU, type, label);
-        if (!isEngineOutput(engine, name) || isDecodedOutput(name))
+        if ((!isEngineOutput(engine, name) || isDecodedOutput(name)) && !isFrameTap(name))
         {
             mHost.try_emplace(name, rt::Coords(dims), rt::DeviceType::kCPU, type, label);
         }
@@ -537,87 +558,69 @@ void QwenDrivePerceptionRunner::upload(std::string const& name)
         cudaMemcpyHostToDevice, mStream));
 }
 
-void QwenDrivePerceptionRunner::ensureHiddenStage(int64_t elements)
+void QwenDrivePerceptionRunner::stageVisionTap(rt::Tensor const& patchFeatures)
 {
-    if (mHiddenStage.getMemoryCapacity() >= elements * 2)
+    checkTapType(patchFeatures, "the visual patch tap");
+    int64_t const elements = mDevice.at(kImgVitFeats).getShape().volume();
+    if (patchFeatures.getShape().volume() != elements)
     {
-        return;
+        throw std::runtime_error(std::string(kImgVitFeats) + ": tap carries "
+            + std::to_string(patchFeatures.getShape().volume()) + " values, the perception graph wants "
+            + std::to_string(elements));
     }
-    mHiddenStage = rt::Tensor(
-        {elements}, rt::DeviceType::kCPU, nvinfer1::DataType::kHALF, "QwenDrivePerceptionRunner::mHiddenStage");
+    nvinfer1::Dims const binding = mDevice.at(kImgVitFeats).getTRTDims();
+    // The vision engine emits 2x2 merge blocks; every patch of a block is one raster cell group apart.
+    int32_t const merge = binding.d[1] / mConfig.llmGridHeight;
+    kernel::unblockVisionTapToBf16(mDevice.at(kImgVitFeats).rawPointer(), patchFeatures.rawPointer(),
+        mConfig.numCameras, binding.d[1], binding.d[2], merge, binding.d[3],
+        patchFeatures.getDataType() == nvinfer1::DataType::kHALF, mStream);
 }
 
-void QwenDrivePerceptionRunner::stageTap(rt::Tensor const& tap, std::string const& binding)
+void QwenDrivePerceptionRunner::stageHiddenStateTap(
+    rt::Tensor const& hiddenStates, std::vector<int64_t> const& imageTokenPositions)
 {
-    rt::Tensor& mirror = mHost.at(binding);
-    int64_t const elements = mirror.getShape().volume();
-    if (tap.getShape().volume() != elements)
+    checkTapType(hiddenStates, "hidden_states");
+    int64_t const needed = mConfig.numImageTokens();
+    if (static_cast<int64_t>(imageTokenPositions.size()) != needed)
     {
-        throw std::runtime_error(binding + ": tap carries " + std::to_string(tap.getShape().volume())
-            + " values, the perception graph wants " + std::to_string(elements));
+        throw std::runtime_error(std::to_string(imageTokenPositions.size()) + " image token positions, the rig needs "
+            + std::to_string(needed));
     }
-    bool const half = tap.getDataType() == nvinfer1::DataType::kHALF;
-    if (!half && tap.getDataType() != nvinfer1::DataType::kBF16)
+    nvinfer1::Dims const hiddenDims = hiddenStates.getTRTDims();
+    if (hiddenDims.nbDims != 2)
     {
-        throw std::runtime_error(
-            binding + ": tap is " + getDataTypeString(tap.getDataType()) + ", expected FLOAT16 or BFLOAT16");
+        throw std::runtime_error("hidden_states must be a [rows, hidden] matrix");
     }
-    CUDA_CHECK(cudaMemcpyAsync(
-        mirror.rawPointer(), tap.rawPointer(), static_cast<size_t>(elements * 2), cudaMemcpyDeviceToHost, mStream));
-    CUDA_CHECK(cudaStreamSynchronize(mStream));
-    if (half)
+    nvinfer1::Dims const llmBinding = mEngine->getTensorShape(kImgLLMFeats);
+    if (hiddenDims.d[1] != llmBinding.d[3])
     {
-        convertHalfToBfloat16(mirror.rawPointer(), elements);
+        throw std::runtime_error("hidden_states has " + std::to_string(hiddenDims.d[1])
+            + " columns, the LLM feature binding wants " + std::to_string(llmBinding.d[3]));
     }
-    if (binding == kImgVitFeats)
+    auto const bounds = std::minmax_element(imageTokenPositions.begin(), imageTokenPositions.end());
+    if (*bounds.first < 0 || *bounds.second >= hiddenDims.d[0])
     {
-        unblockVisionTap(mirror);
+        throw std::runtime_error("image token positions span rows [" + std::to_string(*bounds.first) + ", "
+            + std::to_string(*bounds.second) + "], outside the " + std::to_string(hiddenDims.d[0]) + " available rows");
     }
+    int64_t const rowBytes = needed * static_cast<int64_t>(sizeof(int64_t));
+    if (mImageTokenRows.getMemoryCapacity() < rowBytes)
+    {
+        mImageTokenRowsHost = rt::Tensor({needed}, rt::DeviceType::kCPU, nvinfer1::DataType::kINT64,
+            "QwenDrivePerceptionRunner::mImageTokenRowsHost");
+        mImageTokenRows = rt::Tensor(
+            {needed}, rt::DeviceType::kGPU, nvinfer1::DataType::kINT64, "QwenDrivePerceptionRunner::mImageTokenRows");
+    }
+    std::memcpy(mImageTokenRowsHost.rawPointer(), imageTokenPositions.data(), static_cast<size_t>(rowBytes));
+    CUDA_CHECK(cudaMemcpyAsync(mImageTokenRows.rawPointer(), mImageTokenRowsHost.rawPointer(),
+        static_cast<size_t>(rowBytes), cudaMemcpyHostToDevice, mStream));
+    kernel::gatherImageTokenRowsToBf16(mDevice.at(kImgLLMFeats).rawPointer(), hiddenStates.rawPointer(),
+        mImageTokenRows.rawPointer(), needed, hiddenDims.d[1], hiddenStates.getDataType() == nvinfer1::DataType::kHALF,
+        mStream);
 }
 
-void QwenDrivePerceptionRunner::unblockVisionTap(rt::Tensor& mirror)
-{
-    int32_t const gridH = mConfig.vitGridHeight;
-    int32_t const gridW = mConfig.vitGridWidth;
-    int32_t const merge = gridH / mConfig.llmGridHeight;
-    int32_t const blocksW = gridW / merge;
-    int64_t const dim = mirror.getTRTDims().d[3];
-    int64_t const rowsPerCamera = static_cast<int64_t>(gridH) * gridW;
-    int64_t const rows = static_cast<int64_t>(mConfig.numCameras) * rowsPerCamera;
-
-    if (mVitStage.getMemoryCapacity() < rows * dim * 2)
-    {
-        mVitStage = rt::Tensor(
-            {rows * dim}, rt::DeviceType::kCPU, nvinfer1::DataType::kHALF, "QwenDrivePerceptionRunner::mVitStage");
-    }
-    uint16_t const* source = static_cast<uint16_t const*>(mirror.rawPointer());
-    uint16_t* destination = static_cast<uint16_t*>(mVitStage.rawPointer());
-    for (int32_t cam = 0; cam < mConfig.numCameras; ++cam)
-    {
-        uint16_t const* camSource = source + cam * rowsPerCamera * dim;
-        uint16_t* camDestination = destination + cam * rowsPerCamera * dim;
-        for (int32_t blockH = 0; blockH < gridH / merge; ++blockH)
-        {
-            for (int32_t blockW = 0; blockW < blocksW; ++blockW)
-            {
-                for (int32_t i = 0; i < merge; ++i)
-                {
-                    for (int32_t j = 0; j < merge; ++j)
-                    {
-                        int64_t const from = (static_cast<int64_t>(blockH * blocksW + blockW) * merge + i) * merge + j;
-                        int64_t const to = (blockH * merge + i) * gridW + blockW * merge + j;
-                        std::memcpy(camDestination + to * dim, camSource + from * dim, static_cast<size_t>(dim * 2));
-                    }
-                }
-            }
-        }
-    }
-    std::memcpy(mirror.rawPointer(), mVitStage.rawPointer(), static_cast<size_t>(rows * dim * 2));
-}
-
-void QwenDrivePerceptionRunner::prepareInputs(perception::CameraCalibration const& calibration,
-    perception::OccTarget target, rt::Tensor const& patchFeatures, rt::Tensor const& hiddenStates,
-    std::vector<int64_t> const& imageTokenPositions)
+void QwenDrivePerceptionRunner::prepareGeometry(
+    perception::CameraCalibration const& calibration, perception::OccTarget target)
 {
     auto const& geometry = mConfig.geometry;
     perception::VoxelPoolInputs const voxel = perception::buildVoxelPoolInputs(geometry, calibration);
@@ -642,61 +645,31 @@ void QwenDrivePerceptionRunner::prepareInputs(perception::CameraCalibration cons
     fillBinding(mHost.at(kOccGrid), kOccGrid, heads.occ.grid, false);
     fillBinding(mHost.at(kMapGrid), kMapGrid, heads.mapGrid, false);
 
-    stageTap(patchFeatures, kImgVitFeats);
+    for (std::string const& name : geometryInputs())
+    {
+        upload(name);
+    }
+}
 
-    // The merged image rows are a strided window of the LLM output, so one transfer covers all of them and the
-    // rows are then placed in the (camera, row, column) order the view transform was exported with.
-    int64_t const needed = mConfig.numImageTokens();
-    if (static_cast<int64_t>(imageTokenPositions.size()) != needed)
+void QwenDrivePerceptionRunner::prepareInputs(perception::CameraCalibration const& calibration,
+    perception::OccTarget target, rt::Tensor const& patchFeatures, rt::Tensor const& hiddenStates,
+    std::vector<int64_t> const& imageTokenPositions)
+{
+    // The rig fixes everything the graphs sample from, so a static calibration is derived and uploaded once.
+    uint64_t const key = geometryKey(calibration, target);
+    if (!mGeometryBuilt || key != mGeometryKey)
     {
-        throw std::runtime_error(std::to_string(imageTokenPositions.size()) + " image token positions, the rig needs "
-            + std::to_string(needed));
+        {
+            NVTX_SCOPED_RANGE(nvtxGeometry, "QWEN_DRIVE_PERCEPTION_GEOMETRY", nvtx_colors::LIGHT_BLUE);
+            prepareGeometry(calibration, target);
+        }
+        mGeometryKey = key;
+        mGeometryBuilt = true;
     }
-    nvinfer1::Dims const hiddenDims = hiddenStates.getTRTDims();
-    if (hiddenDims.nbDims != 2)
-    {
-        throw std::runtime_error("hidden_states must be a [rows, hidden] matrix");
-    }
-    nvinfer1::Dims const llmBinding = mEngine->getTensorShape(kImgLLMFeats);
-    if (hiddenDims.d[1] != llmBinding.d[3])
-    {
-        throw std::runtime_error("hidden_states has " + std::to_string(hiddenDims.d[1])
-            + " columns, the LLM feature binding wants " + std::to_string(llmBinding.d[3]));
-    }
-    bool const half = hiddenStates.getDataType() == nvinfer1::DataType::kHALF;
-    if (!half && hiddenStates.getDataType() != nvinfer1::DataType::kBF16)
-    {
-        throw std::runtime_error("hidden_states is " + std::string(getDataTypeString(hiddenStates.getDataType()))
-            + ", expected FLOAT16 or BFLOAT16");
-    }
-    int64_t const hiddenSize = hiddenDims.d[1];
-    auto const bounds = std::minmax_element(imageTokenPositions.begin(), imageTokenPositions.end());
-    int64_t const first = *bounds.first;
-    int64_t const last = *bounds.second;
-    if (first < 0 || last >= hiddenDims.d[0])
-    {
-        throw std::runtime_error("image token positions span rows [" + std::to_string(first) + ", "
-            + std::to_string(last) + "], outside the " + std::to_string(hiddenDims.d[0]) + " available rows");
-    }
-    int64_t const window = last - first + 1;
-    ensureHiddenStage(window * hiddenSize);
-    CUDA_CHECK(cudaMemcpyAsync(mHiddenStage.rawPointer(),
-        static_cast<char const*>(hiddenStates.rawPointer()) + first * hiddenSize * 2,
-        static_cast<size_t>(window * hiddenSize * 2), cudaMemcpyDeviceToHost, mStream));
-    CUDA_CHECK(cudaStreamSynchronize(mStream));
 
-    rt::Tensor& mirror = mHost.at(kImgLLMFeats);
-    uint16_t* destination = static_cast<uint16_t*>(mirror.rawPointer());
-    uint16_t const* source = static_cast<uint16_t const*>(mHiddenStage.rawPointer());
-    for (int64_t row = 0; row < needed; ++row)
-    {
-        int64_t const origin = imageTokenPositions[static_cast<size_t>(row)] - first;
-        std::memcpy(destination + row * hiddenSize, source + origin * hiddenSize, static_cast<size_t>(hiddenSize * 2));
-    }
-    if (half)
-    {
-        convertHalfToBfloat16(mirror.rawPointer(), needed * hiddenSize);
-    }
+    NVTX_SCOPED_RANGE(nvtxTaps, "QWEN_DRIVE_PERCEPTION_TAPS", nvtx_colors::LIGHT_GREEN);
+    stageVisionTap(patchFeatures);
+    stageHiddenStateTap(hiddenStates, imageTokenPositions);
 }
 
 void QwenDrivePerceptionRunner::decodeHeads(PerceptionOutput& output, perception::CameraCalibration const& calibration)
@@ -779,10 +752,6 @@ bool QwenDrivePerceptionRunner::infer(perception::CameraCalibration const& calib
         return false;
     }
 
-    for (std::string const& name : stagedInputs())
-    {
-        upload(name);
-    }
     if (!mContext->enqueueV3(mStream))
     {
         LOG_ERROR("Qwen-Drive perception enqueueV3 failed");
