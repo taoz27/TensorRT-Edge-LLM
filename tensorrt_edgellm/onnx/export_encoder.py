@@ -739,41 +739,36 @@ def _decompose_joint_attention(graph, node):
 
     assert isinstance(q.shape[1], int) and isinstance(k.shape[1], int), \
         "attention head counts must be static"
-    heads_per_group = q.shape[1] // k.shape[1]
+    kv_heads = k.shape[1]
+    num_heads = q.shape[1]
+    heads_per_group = num_heads // kv_heads
     head_dim = q.shape[-1]
+    query_len = q.shape[-2]
     assert isinstance(head_dim, int), "attention head dim must be static"
+    assert isinstance(query_len, int), "attention query length must be static"
 
-    # k/v (B, 4, S, D) -> (B, 16, S, D): unsqueeze head-group dim, tile, flatten
-    def expand_kv(t, tag):
+    # GQA with the group axis broadcast instead of materialised. q is squeezed
+    # to (B, H_kv, H_rep, S_q, D) and k/v are unsqueezed to (B, H_kv, 1, S, D),
+    # so MatMul broadcasts over the group axis and every KV head is read once.
+    # Reshape's leading 0 copies the runtime batch dim, keeping B dynamic.
+    def tvar(tag):
+        return gs.Variable(f"{node.name}_{tag}_v{next(seq)}")
 
-        def tvar():
-            return gs.Variable(f"{node.name}_{tag}_v{next(seq)}")
+    q5 = add("Reshape", f"{node.name}_q5",
+             [q_c,
+              const([0, kv_heads, heads_per_group, query_len, head_dim])],
+             [tvar("q5")])
+    k5 = add("Unsqueeze", f"{node.name}_k5", [k_in, const([2])],
+             [tvar("k5")])
+    v5 = add("Unsqueeze", f"{node.name}_v5", [v_in, const([2])],
+             [tvar("v5")])
+    mask5 = add("Unsqueeze", f"{node.name}_m5", [mask_c, const([2])],
+                [tvar("m5")])
 
-        unsq = add("Unsqueeze", f"{node.name}_{tag}_unsq", [t, const([2])],
-                   [tvar()])
-        tile = add("Tile", f"{node.name}_{tag}_tile",
-                   [unsq.outputs[0],
-                    const([1, 1, heads_per_group, 1, 1])], [tvar()])
-        shape = add("Shape", f"{node.name}_{tag}_shape", [t], [tvar()])
-        b = add("Gather", f"{node.name}_{tag}_b",
-                [shape.outputs[0], const([0])], [tvar()], {"axis": 0})
-        s = add("Gather", f"{node.name}_{tag}_s",
-                [shape.outputs[0], const([2])], [tvar()], {"axis": 0})
-        target = add(
-            "Concat", f"{node.name}_{tag}_target",
-            [b.outputs[0],
-             const([-1]), s.outputs[0],
-             const([head_dim])], [tvar()], {"axis": 0})
-        return add("Reshape", f"{node.name}_{tag}_rs",
-                   [tile.outputs[0], target.outputs[0]], [tvar()])
-
-    k16 = expand_kv(k_in, "k")
-    v16 = expand_kv(v_in, "v")
-
-    k_t = add("Transpose", f"{node.name}_kt", [k16.outputs[0]], [var()],
-              {"perm": [0, 1, 3, 2]})
-    scores = add("MatMul", f"{node.name}_scores", [q_c, k_t.outputs[0]],
-                 [var()])
+    k_t = add("Transpose", f"{node.name}_kt", [k5.outputs[0]], [var()],
+              {"perm": [0, 1, 2, 4, 3]})
+    scores = add("MatMul", f"{node.name}_scores",
+                 [q5.outputs[0], k_t.outputs[0]], [var()])
     scale_dtype = {
         onnx.TensorProto.FLOAT: np.float32,
         onnx.TensorProto.FLOAT16: np.float16,
@@ -788,20 +783,22 @@ def _decompose_joint_attention(graph, node):
                                                     dtype=ml_dtypes.bfloat16))
     scaled = add("Mul", f"{node.name}_scale",
                  [scores.outputs[0], scale_const], [var()])
-    masked = add("Add", f"{node.name}_mask", [scaled.outputs[0], mask_c],
-                 [var()])
+    masked = add("Add", f"{node.name}_mask",
+                 [scaled.outputs[0], mask5.outputs[0]], [var()])
     probs = add("Softmax", f"{node.name}_softmax", [masked.outputs[0]],
                 [var()], {"axis": -1})
+    ctx = add("MatMul", f"{node.name}_ctx",
+              [probs.outputs[0], v5.outputs[0]], [var()])
+    result = add("Reshape", f"{node.name}_out5",
+                 [ctx.outputs[0],
+                  const([0, num_heads, query_len, head_dim])], [var()])
     if out_enum is not None and out_enum != compute_enum:
-        result = add("MatMul", f"{node.name}_out",
-                     [probs.outputs[0], v16.outputs[0]], [var()])
         add("Cast", f"{node.name}_outcast", [result.outputs[0]], [out],
             {"to": out_enum})
     else:
         # gs Tensor.inputs is the consumer list, so the producer link requires
         # binding ``out`` as the node output, not aliasing via tensor.inputs.
-        add("MatMul", f"{node.name}_out", [probs.outputs[0], v16.outputs[0]],
-            [out])
+        add("Identity", f"{node.name}_out", [result.outputs[0]], [out])
 
 
 def _decompose_qwen_drive_trt_native_ops(model_path: str,
