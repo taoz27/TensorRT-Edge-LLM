@@ -338,9 +338,18 @@ def ms_deformable_attn(value: torch.Tensor,
     attention_weights = attention_weights.transpose(1, 2).reshape(
         bs * num_heads, 1, num_queries,
         len(spatial_shapes) * num_points)
-    output = (torch.stack(sampling_value_list, dim=-2).flatten(-2) *
-              attention_weights).sum(-1).view(bs, num_heads * embed_dims,
-                                              num_queries)
+    # Reduce each level before adding them: the levels then never meet in a
+    # concatenated tensor, so the compiler only has to reduce `num_points`
+    # contiguous terms at a time instead of materialising the stack. The
+    # weighted sum stays float32 like the interpolation it consumes.
+    output = None
+    for level, sampled in enumerate(sampling_value_list):
+        weight_l = attention_weights[:, :, :,
+                                      level * num_points:(level + 1) *
+                                      num_points]
+        term = (sampled * weight_l).sum(-1)
+        output = term if output is None else output + term
+    output = output.view(bs, num_heads * embed_dims, num_queries)
     return output.transpose(1, 2).contiguous().to(value.dtype)
 
 
