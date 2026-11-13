@@ -1840,6 +1840,29 @@ def _planner_attention_translation(
     )
 
 
+# ---------------------------------------------------------------------------
+# MsDeformAttnPlugin (Qwen-Drive multi-scale deformable attention)
+# ---------------------------------------------------------------------------
+
+_MS_DEFORM_ATTN_T = OnnxUnion[onnxscript.FLOAT16, onnxscript.BFLOAT16,
+                              onnxscript.FLOAT]
+
+
+@script()
+def _ms_deform_attn_translation(
+    value: _MS_DEFORM_ATTN_T,
+    sampling_locations: _MS_DEFORM_ATTN_T,
+    attention_weights: _MS_DEFORM_ATTN_T,
+    spatial_shapes: Sequence[int],
+) -> _MS_DEFORM_ATTN_T:
+    return _trt_edgellm.MsDeformAttnPlugin(
+        value,
+        sampling_locations,
+        attention_weights,
+        spatial_shapes=spatial_shapes,
+    )
+
+
 def build_custom_translation_table() -> dict:
     """Return the ``custom_translation_table`` for ``torch.onnx.export(dynamo=True)``.
 
@@ -1908,6 +1931,8 @@ def build_custom_translation_table() -> dict:
         _voxel_pool_translation,
         torch.ops.trt.planner_attention.default:
         _planner_attention_translation,
+        torch.ops.trt.ms_deform_attn.default:
+        _ms_deform_attn_translation,
         torch.ops.trt_edgellm.int4_moe_plugin.default:
         _int4_moe_plugin_translation,
         torch.ops.trt_edgellm.Nvfp4MoePlugin.default:

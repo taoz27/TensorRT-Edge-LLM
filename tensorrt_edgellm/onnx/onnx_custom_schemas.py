@@ -2634,6 +2634,77 @@ _planner_attention_plugin_schema = OpSchema(
     ],
 )
 
+# ---------------------------------------------------------------------------
+# trt_edgellm::MsDeformAttnPlugin
+# ---------------------------------------------------------------------------
+
+_ms_deform_attn_plugin_schema = OpSchema(
+    name="MsDeformAttnPlugin",
+    domain="trt_edgellm",
+    since_version=_SCHEMA_SINCE_VERSION,
+    doc=
+    ("Multi-scale deformable attention of the Qwen-Drive BEV perception. One "
+     "call bilinearly samples ``value`` at every normalised "
+     "``sampling_locations`` position, weights each tap by "
+     "``attention_weights`` and accumulates in float32, so neither the "
+     "per-level grid_sample intermediates nor the transposes feeding them "
+     "exist in the graph. The sum of ``spatial_shapes`` areas must equal the "
+     "``value`` token count."),
+    inputs=[
+        OpSchema.FormalParameter(
+            name="value",
+            description="Feature bank [batch, num_value, heads, head_dim] "
+            "token-major, levels concatenated along num_value",
+            type_str="T1",
+        ),
+        OpSchema.FormalParameter(
+            name="sampling_locations",
+            description="Normalised sample positions "
+            "[batch, num_query, heads, levels, points, 2]",
+            type_str="T2",
+        ),
+        OpSchema.FormalParameter(
+            name="attention_weights",
+            description="Softmax attention weight per sample "
+            "[batch, num_query, heads, levels, points]",
+            type_str="T3",
+        ),
+    ],
+    outputs=[
+        OpSchema.FormalParameter(
+            name="output",
+            description="Attended features [batch, num_query, heads * head_dim]",
+            type_str="T1",
+        ),
+    ],
+    type_constraints=[
+        (
+            "T1",
+            ["tensor(float16)", "tensor(bfloat16)", "tensor(float)"],
+            "Feature and output data type.",
+        ),
+        (
+            "T2",
+            ["tensor(float16)", "tensor(bfloat16)", "tensor(float)"],
+            "Sampling location data type.",
+        ),
+        (
+            "T3",
+            ["tensor(float16)", "tensor(bfloat16)", "tensor(float)"],
+            "Attention weight data type.",
+        ),
+    ],
+    attributes=[
+        OpSchema.Attribute(
+            name="spatial_shapes",
+            type=OpSchema.AttrType.INTS,
+            description="Flattened (height, width) per level, two ints per "
+            "level, levels in the order they concatenate along num_value",
+            required=True,
+        ),
+    ],
+)
+
 _ALL_CUSTOM_SCHEMAS: tuple[OpSchema, ...] = (
     _attention_plugin_schema,
     _qsa_attention_plugin_schema,
@@ -2667,6 +2738,7 @@ _ALL_CUSTOM_SCHEMAS: tuple[OpSchema, ...] = (
     _gemma4_audio_attention_plugin_schema,
     _voxel_pool_plugin_schema,
     _planner_attention_plugin_schema,
+    _ms_deform_attn_plugin_schema,
 )
 
 _registered_tensorrt_edgellm_schemas: bool = False

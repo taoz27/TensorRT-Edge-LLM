@@ -23,7 +23,7 @@ TensorRT plugin runtime.
 
 import logging
 import os
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 
@@ -2525,3 +2525,102 @@ def _(query, scene_key, scene_value, expert_key, expert_value, scene_lengths,
       num_q_heads, num_kv_heads, head_size, query_len, scene_capacity,
       expert_len, scale, num_splits):
     return torch.empty_like(query)
+
+
+# ---------------------------------------------------------------------------
+# Custom op: trt::ms_deform_attn (Qwen-Drive multi-scale deformable attention)
+# ---------------------------------------------------------------------------
+
+
+def _ms_deform_attn_eager(
+    value: torch.Tensor,
+    sampling_locations: torch.Tensor,
+    attention_weights: torch.Tensor,
+    spatial_shapes: Sequence[int],
+) -> torch.Tensor:
+    """Deformable attention as one ``grid_sample`` per level — the eager reference.
+
+    ``spatial_shapes`` is the flattened ``(height, width)`` list of the feature
+    levels. Layouts are the model-native ones: ``value`` is
+    ``[bs, num_value, heads, dims_per_head]`` token-major with the levels
+    concatenated along ``num_value``, ``sampling_locations`` is
+    ``[bs, num_query, heads, levels, points, 2]`` in normalized pixels and
+    ``attention_weights`` is ``[bs, num_query, heads, levels, points]``.
+
+    Sampling runs in float32 — the host geometry is float32 and the fused
+    kernel likewise interpolates and accumulates in float32 — and only the
+    result returns to the value dtype.
+    """
+    import torch.nn.functional as F
+
+    levels = [(spatial_shapes[2 * i], spatial_shapes[2 * i + 1])
+              for i in range(len(spatial_shapes) // 2)]
+    bs, _, num_heads, embed_dims = value.shape
+    _, num_queries, _, _, num_points, _ = sampling_locations.shape
+    # Camera-head-level major in one pass instead of a strided transpose per level:
+    # every per-level slice is then a contiguous (queries, points, 2) block, so the
+    # sampler reads whole sectors instead of one coordinate pair at a time.
+    sampling_grids = (2 * sampling_locations.to(torch.float32) -
+                      1).permute(0, 2, 3, 1, 4, 5)
+    # Same for the feature bank: token-major -> head/dim major, then each level
+    # is a contiguous (dims, height, width) block.
+    value_hd = value.permute(0, 2, 3, 1)
+    value_list = torch.split(value_hd, [H_ * W_ for H_, W_ in levels], dim=3)
+    sampling_value_list = []
+    for level, (height, width) in enumerate(levels):
+        value_l = value_list[level].reshape(bs * num_heads, embed_dims, height,
+                                            width)
+        sampling_grid_l = sampling_grids[:, :, level].reshape(
+            bs * num_heads, num_queries, num_points, 2)
+        sampling_value_list.append(
+            F.grid_sample(value_l.to(torch.float32),
+                          sampling_grid_l,
+                          mode="bilinear",
+                          padding_mode="zeros",
+                          align_corners=False))
+    attention_weights = attention_weights.to(torch.float32).permute(
+        0, 2, 3, 1, 4)
+    # Reduce each level before adding them: the levels then never meet in a
+    # concatenated tensor, so the compiler only has to reduce `num_points`
+    # contiguous terms at a time instead of materialising the stack. The
+    # weighted sum stays float32 like the interpolation it consumes.
+    output = None
+    for level, sampled in enumerate(sampling_value_list):
+        weight_l = attention_weights[:, :, level].reshape(
+            bs * num_heads, 1, num_queries, num_points)
+        term = (sampled * weight_l).sum(-1)
+        output = term if output is None else output + term
+    output = output.view(bs, num_heads * embed_dims, num_queries)
+    return output.transpose(1, 2).contiguous().to(value.dtype)
+
+
+@torch.library.custom_op("trt::ms_deform_attn", mutates_args=())
+def ms_deform_attn(
+    value: torch.Tensor,
+    sampling_locations: torch.Tensor,
+    attention_weights: torch.Tensor,
+    spatial_shapes: Sequence[int],
+) -> torch.Tensor:
+    """Multi-scale deformable attention of the Qwen-Drive BEV perception.
+
+    One call covers every level, head and point of the sampling: bilinear
+    interpolation of ``value`` at the normalised ``sampling_locations`` weighted
+    by ``attention_weights``, all accumulated in float32. In the exported graph
+    this is a single TensorRT plugin node, so neither the per-level
+    ``grid_sample`` intermediates (671 MB fp32 per level in the BEV encoder) nor
+    the transposes feeding them are materialised. The per-level ``(height,
+    width)`` pairs are ints rather than tensor metadata so the ONNX translation
+    can emit them as one plugin attribute.
+    """
+    return _ms_deform_attn_eager(value, sampling_locations, attention_weights,
+                                 spatial_shapes)
+
+
+@ms_deform_attn.register_fake
+def _(value, sampling_locations, attention_weights, spatial_shapes):
+    batch, _, num_heads, head_dim = value.shape
+    return torch.empty(batch,
+                       sampling_locations.shape[1],
+                       num_heads * head_dim,
+                       dtype=value.dtype,
+                       device=value.device)

@@ -67,7 +67,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ...config import PerceptionConfig
-from ..ops import voxel_pool
+from ..ops import ms_deform_attn, voxel_pool
 from . import perception_geometry as geo
 
 logger = logging.getLogger(__name__)
@@ -303,7 +303,7 @@ def ms_deformable_attn(value: torch.Tensor,
                        spatial_shapes: Sequence[Tuple[int, int]],
                        sampling_locations: torch.Tensor,
                        attention_weights: torch.Tensor) -> torch.Tensor:
-    """Deformable attention as one ``grid_sample`` per level — the export form.
+    """Multi-scale deformable attention, one plugin node in the exported graph.
 
     ``value`` is ``[bs, num_value, heads, dims_per_head]`` with the levels
     concatenated along ``num_value``; ``sampling_locations`` is
@@ -311,51 +311,13 @@ def ms_deformable_attn(value: torch.Tensor,
     ``attention_weights`` is ``[bs, num_query, heads, levels, points]``.
 
     ``spatial_shapes`` is a Python sequence of ``(height, width)`` because the
-    level split must be known while the graph is built: the shapes feeding
-    ``grid_sample`` depend on it.
-
-    Sampling runs in float32 — the host geometry is float32 and the reference
-    kernel likewise interpolates and accumulates in float32 — and only the
-    result returns to the value dtype.
+    level split must be static: it travels into the plugin as one attribute.
+    Eager runs the decomposed ``grid_sample`` reference; the graph gets the
+    fused kernel, which interpolates and accumulates in float32 and returns the
+    value dtype — the intermediates of the per-level samplers never exist.
     """
-    bs, _, num_heads, embed_dims = value.shape
-    _, num_queries, _, _, num_points, _ = sampling_locations.shape
-    # Camera-head-level major in one pass instead of a strided transpose per level:
-    # every per-level slice is then a contiguous (queries, points, 2) block, so the
-    # sampler reads whole sectors instead of one coordinate pair at a time.
-    sampling_grids = (2 * sampling_locations.to(torch.float32) -
-                      1).permute(0, 2, 3, 1, 4, 5)
-    # Same for the feature bank: token-major -> head/dim major, then each level
-    # is a contiguous (dims, height, width) block.
-    value_hd = value.permute(0, 2, 3, 1)
-    value_list = torch.split(value_hd, [H_ * W_ for H_, W_ in spatial_shapes],
-                             dim=3)
-    sampling_value_list = []
-    for level, (height, width) in enumerate(spatial_shapes):
-        value_l = value_list[level].reshape(bs * num_heads, embed_dims, height,
-                                            width)
-        sampling_grid_l = sampling_grids[:, :, level].reshape(
-            bs * num_heads, num_queries, num_points, 2)
-        sampling_value_list.append(
-            F.grid_sample(value_l.to(torch.float32),
-                          sampling_grid_l,
-                          mode="bilinear",
-                          padding_mode="zeros",
-                          align_corners=False))
-    attention_weights = attention_weights.to(torch.float32).permute(
-        0, 2, 3, 1, 4)
-    # Reduce each level before adding them: the levels then never meet in a
-    # concatenated tensor, so the compiler only has to reduce `num_points`
-    # contiguous terms at a time instead of materialising the stack. The
-    # weighted sum stays float32 like the interpolation it consumes.
-    output = None
-    for level, sampled in enumerate(sampling_value_list):
-        weight_l = attention_weights[:, :, level].reshape(
-            bs * num_heads, 1, num_queries, num_points)
-        term = (sampled * weight_l).sum(-1)
-        output = term if output is None else output + term
-    output = output.view(bs, num_heads * embed_dims, num_queries)
-    return output.transpose(1, 2).contiguous().to(value.dtype)
+    flat_shapes = [dim for height, width in spatial_shapes for dim in (height, width)]
+    return ms_deform_attn(value, sampling_locations, attention_weights, flat_shapes)
 
 
 def offset_normalizer(spatial_shapes: Sequence[Tuple[int, int]],
