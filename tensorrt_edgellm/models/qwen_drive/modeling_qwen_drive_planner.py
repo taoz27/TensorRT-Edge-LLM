@@ -22,10 +22,12 @@ Joint attention concatenates the VLM's cached scene K/V (read-only graph
 inputs, one pair per ``layers_per_kv`` expert layers) with the waypoint tokens'
 own K/V, so no KV-cache update op is needed and the graph has a single output.
 
-TRT native ops: ``trt::rope_onnx`` (partial rotary over the leading rotary_dim
-channels of each head) and ``trt::attention_onnx`` (non-causal, additive mask,
-GQA). Module and parameter names mirror the official ``planning_expert`` so
-checkpoint keys load strictly after stripping the ``planning_expert.`` prefix.
+TRT ops: ``trt::rope_onnx`` (partial rotary over the leading rotary_dim
+channels of each head) and the ``PlannerAttentionPlugin`` behind
+``trt::planner_attention`` (split-KV, non-causal, GQA, early exit on
+``scene_lengths``). Module and parameter names mirror the official
+``planning_expert`` so checkpoint keys load strictly after stripping the
+``planning_expert.`` prefix.
 """
 
 from __future__ import annotations
@@ -145,7 +147,7 @@ def _apply_partial_rope(
 class PlannerLayer(nn.Module):
     """One joint-attention diffusion-transformer layer (adaLN-gated, SwiGLU)."""
 
-    def __init__(self, cfg: PlannerConfig) -> None:
+    def __init__(self, cfg: PlannerConfig, num_attention_splits: int = 8) -> None:
         super().__init__()
         hidden = cfg.hidden_size
         self.num_heads = cfg.num_attention_heads
@@ -154,6 +156,8 @@ class PlannerLayer(nn.Module):
         self.heads_per_group = self.num_heads // self.num_kv_heads
         self.rotary_dim = cfg.rotary_dim
         self.attention_scale = cfg.head_dim**-0.5
+        self.num_attention_splits = num_attention_splits
+        self.query_len = cfg.n_waypoints
 
         # Fused projection in the VLM's layout: per key/value group, the query
         # heads and their output gates come first, then one key and one value head.
@@ -199,10 +203,10 @@ class PlannerLayer(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         position_ids: torch.Tensor,
-        attn_mask: torch.Tensor,
+        scene_lengths: torch.Tensor,
         condition: torch.Tensor,
     ) -> torch.Tensor:
-        from ..ops import attention_onnx
+        from ..ops import planner_attention
 
         bsz, length, _ = hidden_states.shape
         modulation = self.adaln_modulation(condition).chunk(6, dim=-1)
@@ -220,13 +224,21 @@ class PlannerLayer(nn.Module):
         key = _apply_partial_rope(key, rope_cos, rope_sin, position_ids,
                                   self.rotary_dim)
 
-        attn = attention_onnx(
+        attn = planner_attention(
             query,
-            torch.cat([scene_key, key], dim=2),
-            torch.cat([scene_value, value], dim=2),
-            attn_mask=attn_mask,
-            is_causal=False,
-            scale=self.attention_scale,
+            scene_key,
+            scene_value,
+            key,
+            value,
+            scene_lengths,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.query_len,
+            int(scene_key.shape[2]),
+            self.query_len,
+            self.attention_scale,
+            self.num_attention_splits,
         )
         attn = attn.transpose(1, 2).reshape(bsz, length, -1)
         attn = attn * torch.sigmoid(gate.reshape(bsz, length, -1))
@@ -261,7 +273,7 @@ class QwenDrivePlanner(nn.Module):
     step's ``noise_trajectory``.
     """
 
-    def __init__(self, cfg: PlannerConfig) -> None:
+    def __init__(self, cfg: PlannerConfig, num_attention_splits: int = 8) -> None:
         super().__init__()
         self.cfg = cfg
         self.n_waypoints = cfg.n_waypoints
@@ -294,7 +306,8 @@ class QwenDrivePlanner(nn.Module):
         self.query_fusion = _mlp(hidden * 7, hidden)
 
         self.layers = nn.ModuleList(
-            PlannerLayer(cfg) for _ in range(cfg.num_hidden_layers))
+            PlannerLayer(cfg, num_attention_splits)
+            for _ in range(cfg.num_hidden_layers))
         self.final_layernorm = RMSNorm(hidden, cfg.rms_norm_eps)
         self.out_proj = nn.Linear(hidden, cfg.action_dim)
 
@@ -373,28 +386,9 @@ class QwenDrivePlanner(nn.Module):
         rope_cos = table[:, :half].to(dtype)
         rope_sin = table[:, half:].to(dtype)
 
-        # Additive joint-attention mask: scene columns beyond scene_lengths are
-        # zero padding; the experts' own waypoint columns always attend.
-        max_cap = scene_k_caches[0].shape[2]
-        scene_pos = torch.arange(max_cap,
-                                 device=noise_trajectory.device,
-                                 dtype=torch.int32).view(1, 1, 1, -1)
-        scene_mask = torch.zeros(bsz,
-                                 1,
-                                 q_len,
-                                 max_cap,
-                                 dtype=dtype,
-                                 device=noise_trajectory.device)
-        scene_mask = scene_mask.masked_fill(
-            scene_pos >= scene_lengths.view(-1, 1, 1, 1), float("-inf"))
-        expert_mask = torch.zeros(bsz,
-                                  1,
-                                  q_len,
-                                  q_len,
-                                  dtype=dtype,
-                                  device=noise_trajectory.device)
-        attn_mask = torch.cat([scene_mask, expert_mask], dim=-1)
-
+        # Each layer attends to the live scene columns plus its own waypoints;
+        # the plugin derives that mask from scene_lengths, so the graph carries
+        # no concatenated K/V and no additive mask.
         for index, layer in enumerate(self.layers):
             scene_k = scene_k_caches[index // self.layers_per_kv]
             scene_v = scene_v_caches[index // self.layers_per_kv]
@@ -405,7 +399,7 @@ class QwenDrivePlanner(nn.Module):
                 rope_cos,
                 rope_sin,
                 attention_pos_id,
-                attn_mask,
+                scene_lengths,
                 condition,
             )
 
@@ -563,14 +557,17 @@ class QwenDrivePlanner(nn.Module):
 _PLANNER_PREFIX = "planning_expert."
 
 
-def build_qwen_drive_planner(cfg: PlannerConfig, weights: dict,
-                             dtype: torch.dtype) -> QwenDrivePlanner:
+def build_qwen_drive_planner(cfg: PlannerConfig,
+                             weights: dict,
+                             dtype: torch.dtype,
+                             num_attention_splits: int = 8
+                             ) -> QwenDrivePlanner:
     """Construct the planner and strict-load ``planning_expert.*`` weights.
 
     Checkpoint keys map 1:1 onto the module tree after stripping the prefix;
     strict load is the audit gate (V-B0): any missing or unexpected key raises.
     """
-    model = QwenDrivePlanner(cfg)
+    model = QwenDrivePlanner(cfg, num_attention_splits)
     model = model.to(dtype)
     state = {
         key[len(_PLANNER_PREFIX):]: tensor.to(dtype)

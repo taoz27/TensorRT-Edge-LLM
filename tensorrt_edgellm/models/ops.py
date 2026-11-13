@@ -2441,3 +2441,87 @@ def _(img_feats, img_depth, coords, point_indices, sort_indices,
                        dtype=torch.promote_types(img_feats.dtype,
                                                  img_depth.dtype),
                        device=img_feats.device)
+
+
+# ---------------------------------------------------------------------------
+# Custom op: trt::planner_attention (Qwen-Drive planner joint attention)
+# ---------------------------------------------------------------------------
+
+
+def _planner_attention_eager(
+    query: torch.Tensor,
+    scene_key: torch.Tensor,
+    scene_value: torch.Tensor,
+    expert_key: torch.Tensor,
+    expert_value: torch.Tensor,
+    scene_lengths: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Reference joint attention over the live scene columns plus all experts."""
+    batch, num_heads, query_len, head_dim = query.shape
+    num_kv_heads = scene_key.shape[1]
+    groups = num_heads // num_kv_heads
+    scene_capacity = scene_key.shape[2]
+
+    keys = torch.cat([scene_key, expert_key], dim=2).float()
+    values = torch.cat([scene_value, expert_value], dim=2).float()
+    total_len = keys.shape[2]
+
+    columns = torch.arange(total_len, device=query.device)
+    # Scene columns past ``scene_lengths`` are padding; the expert columns that
+    # follow the scene cache always attend, whatever the live scene length is.
+    live = (columns.view(1, -1) < scene_lengths.view(-1, 1)) | (
+        columns.view(1, -1) >= scene_capacity)
+
+    q = query.float().view(batch, num_kv_heads, groups, query_len, head_dim)
+    scores = torch.matmul(q,
+                          keys.unsqueeze(2).transpose(-1, -2)) * float(scale)
+    scores = scores.masked_fill(~live.view(batch, 1, 1, 1, total_len),
+                                float("-inf"))
+    probs = torch.softmax(scores, dim=-1)
+    out = torch.matmul(probs, values.unsqueeze(2))
+    return out.reshape(batch, num_heads, query_len, head_dim).to(query.dtype)
+
+
+@torch.library.custom_op("trt::planner_attention", mutates_args=())
+def planner_attention(
+    query: torch.Tensor,
+    scene_key: torch.Tensor,
+    scene_value: torch.Tensor,
+    expert_key: torch.Tensor,
+    expert_value: torch.Tensor,
+    scene_lengths: torch.Tensor,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    query_len: int,
+    scene_capacity: int,
+    expert_len: int,
+    scale: float,
+    num_splits: int,
+) -> torch.Tensor:
+    """Split-KV joint attention of the Qwen-Drive planning expert.
+
+    ``query`` is ``[batch, num_q_heads, query_len, head_dim]`` (waypoints of one
+    denoising step), the scene caches are ``[batch, num_kv_heads, capacity,
+    head_dim]`` snapshots of the VLM KV pool, and the expert tensors are this
+    layer's own ``[batch, num_kv_heads, query_len, head_dim]`` waypoint K/V.
+    ``scene_lengths`` carries the live scene column count per request.
+
+    In the exported graph this is a single TensorRT plugin node: the plugin
+    partitions ``[0, scene_lengths[b])`` across ``num_splits`` CTAs instead of
+    materialising the concatenated K/V and the additive scene mask. The shape
+    parameters are ints rather than tensor metadata so the ONNX translation can
+    emit them as plugin attributes.
+    """
+    del num_q_heads, num_kv_heads, head_size, query_len, scene_capacity
+    del expert_len, num_splits
+    return _planner_attention_eager(query, scene_key, scene_value, expert_key,
+                                    expert_value, scene_lengths, scale)
+
+
+@planner_attention.register_fake
+def _(query, scene_key, scene_value, expert_key, expert_value, scene_lengths,
+      num_q_heads, num_kv_heads, head_size, query_len, scene_capacity,
+      expert_len, scale, num_splits):
+    return torch.empty_like(query)

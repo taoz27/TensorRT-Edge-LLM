@@ -806,12 +806,14 @@ def _decompose_qwen_drive_trt_native_ops(model_path: str,
     """Rewrite the planner's trt-domain ops into core ONNX ops, in place.
 
     TRT 10.x cannot build the graph as exported: the parser has no importer
-    for ``trt::RotaryEmbedding`` (it falls back to plugin lookup and fails)
-    and the native ``trt::Attention`` importer asserts once a graph holds
-    more than one attention node. The planner emits 2*L RotaryEmbedding plus
-    L Attention nodes, so both are decomposed with core ops. The decomposed
-    attention keeps the query's dtype (bf16 in the deployed graph), so the
-    GQA matmuls run on bf16 tensor cores instead of TF32.
+    for ``trt::RotaryEmbedding`` (it falls back to plugin lookup and fails).
+    The planner emits 2*L RotaryEmbedding nodes, so they are decomposed with
+    core ops. Attention itself is already the split-KV ``PlannerAttentionPlugin``
+    node, so only a graph exported by an older exporter still carries the native
+    ``trt::Attention`` nodes (which the native importer rejects beyond one node)
+    and those are decomposed too. The decomposed attention keeps the query's
+    dtype (bf16 in the deployed graph), so the GQA matmuls run on bf16 tensor
+    cores instead of TF32.
     """
     model = onnx.load(model_path, load_external_data=False)
     graph = gs.import_onnx(model)
@@ -835,9 +837,10 @@ def _decompose_qwen_drive_trt_native_ops(model_path: str,
         node.outputs.clear()
         graph.nodes.remove(node)
 
-    assert n_rope == 2 * num_hidden_layers and n_attn == num_hidden_layers, \
+    assert n_rope == 2 * num_hidden_layers and n_attn in (0, num_hidden_layers), \
         f"planner graph carried {n_rope} RotaryEmbedding + {n_attn} " \
-        f"Attention nodes, expected {2 * num_hidden_layers} + {num_hidden_layers}"
+        f"Attention nodes, expected {2 * num_hidden_layers} + 0 or " \
+        f"{num_hidden_layers}"
 
     onnx.save(gs.export_onnx(graph), model_path)
     logger.info("Decomposed %d RotaryEmbedding + %d Attention nodes: %s",
@@ -850,6 +853,7 @@ def export_qwen_drive_planner_onnx(
     config: "PlannerConfig",
     max_kv_cache_capacity: int,
     dtype: torch.dtype = torch.float16,
+    num_attention_splits: int = 8,
 ) -> None:
     """Export Qwen-Drive planning expert (one denoising step) to ONNX.
 
@@ -860,6 +864,8 @@ def export_qwen_drive_planner_onnx(
         config:      :class:`~config.PlannerConfig` with expert hyperparameters.
         max_kv_cache_capacity: Fixed scene KV cache capacity (must match LLM engine).
         dtype:       Weight dtype (default ``float16``).
+        num_attention_splits: Scene-range partitions the joint-attention plugin
+                     scans in parallel; baked into the plugin node.
     """
     device = "cpu"
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
@@ -867,7 +873,7 @@ def export_qwen_drive_planner_onnx(
     from ..models.qwen_drive.modeling_qwen_drive_planner import \
         build_qwen_drive_planner
     logger.info("Building Qwen-Drive planning expert ...")
-    model = build_qwen_drive_planner(config, weights, dtype)
+    model = build_qwen_drive_planner(config, weights, dtype, num_attention_splits)
     model = model.to(device)
     model.eval()
 
@@ -877,6 +883,11 @@ def export_qwen_drive_planner_onnx(
     _run_dynamo_export(model, dynamo_inputs, output_path, onnx_input_names,
                        output_names, dynamic_shapes)
     _decompose_qwen_drive_trt_native_ops(output_path, config.num_hidden_layers)
+
+    plugin_nodes = _count_onnx_ops(output_path, "PlannerAttentionPlugin")
+    assert plugin_nodes == config.num_hidden_layers, \
+        f"planner graph carries {plugin_nodes} PlannerAttentionPlugin nodes, " \
+        f"expected {config.num_hidden_layers}"
 
 
 def write_planner_action_config(config: "PlannerConfig",

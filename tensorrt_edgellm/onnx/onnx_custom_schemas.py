@@ -2517,6 +2517,123 @@ _voxel_pool_plugin_schema = OpSchema(
     ],
 )
 
+# ---------------------------------------------------------------------------
+# trt_edgellm::PlannerAttentionPlugin
+# ---------------------------------------------------------------------------
+
+_planner_attention_plugin_schema = OpSchema(
+    name="PlannerAttentionPlugin",
+    domain="trt_edgellm",
+    since_version=_SCHEMA_SINCE_VERSION,
+    doc=
+    ("Split-KV joint attention of the Qwen-Drive planning expert. The waypoint "
+     "queries attend to the first ``scene_lengths[batch]`` columns of the "
+     "snapshot scene K/V plus every expert column; the plugin partitions the "
+     "live scene range across ``num_splits`` CTAs and merges the per-split "
+     "softmax state, so neither the concatenated K/V nor the additive scene "
+     "mask is materialised."),
+    inputs=[
+        OpSchema.FormalParameter(
+            name="query",
+            description=
+            "Waypoint queries [batch, num_q_heads, query_len, head_size]",
+            type_str="T",
+        ),
+        OpSchema.FormalParameter(
+            name="scene_key",
+            description="Scene K cache [batch, num_kv_heads, capacity, head_size]",
+            type_str="T",
+        ),
+        OpSchema.FormalParameter(
+            name="scene_value",
+            description="Scene V cache [batch, num_kv_heads, capacity, head_size]",
+            type_str="T",
+        ),
+        OpSchema.FormalParameter(
+            name="expert_key",
+            description=
+            "Layer waypoint K [batch, num_kv_heads, query_len, head_size]",
+            type_str="T",
+        ),
+        OpSchema.FormalParameter(
+            name="expert_value",
+            description=
+            "Layer waypoint V [batch, num_kv_heads, query_len, head_size]",
+            type_str="T",
+        ),
+        OpSchema.FormalParameter(
+            name="scene_lengths",
+            description="Live scene columns per batch element [batch] (int32)",
+            type_str="tensor(int32)",
+        ),
+    ],
+    outputs=[
+        OpSchema.FormalParameter(
+            name="attn_output",
+            description=
+            "Attended waypoints [batch, num_q_heads, query_len, head_size]",
+            type_str="T",
+        ),
+    ],
+    type_constraints=[
+        (
+            "T",
+            ["tensor(float16)", "tensor(bfloat16)", "tensor(float)"],
+            "Query and cache data type.",
+        ),
+    ],
+    attributes=[
+        OpSchema.Attribute(
+            name="num_q_heads",
+            type=OpSchema.AttrType.INT,
+            description="Query head count",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="num_kv_heads",
+            type=OpSchema.AttrType.INT,
+            description="Key/value head count (query heads are grouped into these)",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="head_size",
+            type=OpSchema.AttrType.INT,
+            description="Channels per head (256)",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="query_len",
+            type=OpSchema.AttrType.INT,
+            description="Waypoint count, i.e. query rows",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="scene_capacity",
+            type=OpSchema.AttrType.INT,
+            description="Allocated scene cache rows",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="expert_len",
+            type=OpSchema.AttrType.INT,
+            description="Waypoint key count appended after the scene range",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="scale",
+            type=OpSchema.AttrType.FLOAT,
+            description="Softmax scale applied to the QK^T dot products",
+            required=True,
+        ),
+        OpSchema.Attribute(
+            name="num_splits",
+            type=OpSchema.AttrType.INT,
+            description="Scene range partitions scanned in parallel",
+            required=True,
+        ),
+    ],
+)
+
 _ALL_CUSTOM_SCHEMAS: tuple[OpSchema, ...] = (
     _attention_plugin_schema,
     _qsa_attention_plugin_schema,
@@ -2549,6 +2666,7 @@ _ALL_CUSTOM_SCHEMAS: tuple[OpSchema, ...] = (
     _dflash2_grouped_dynamic_conv_schema,
     _gemma4_audio_attention_plugin_schema,
     _voxel_pool_plugin_schema,
+    _planner_attention_plugin_schema,
 )
 
 _registered_tensorrt_edgellm_schemas: bool = False

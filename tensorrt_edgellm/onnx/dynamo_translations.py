@@ -1797,6 +1797,49 @@ def _voxel_pool_translation(
     )
 
 
+# ---------------------------------------------------------------------------
+# PlannerAttentionPlugin (Qwen-Drive planner split-KV joint attention)
+# ---------------------------------------------------------------------------
+
+_PLANNER_ATTENTION_T = OnnxUnion[onnxscript.FLOAT16, onnxscript.BFLOAT16,
+                                 onnxscript.FLOAT]
+
+
+@script()
+def _planner_attention_translation(
+    query: _PLANNER_ATTENTION_T,
+    scene_key: _PLANNER_ATTENTION_T,
+    scene_value: _PLANNER_ATTENTION_T,
+    expert_key: _PLANNER_ATTENTION_T,
+    expert_value: _PLANNER_ATTENTION_T,
+    scene_lengths: onnxscript.INT32,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    query_len: int,
+    scene_capacity: int,
+    expert_len: int,
+    scale: float,
+    num_splits: int,
+) -> _PLANNER_ATTENTION_T:
+    return _trt_edgellm.PlannerAttentionPlugin(
+        query,
+        scene_key,
+        scene_value,
+        expert_key,
+        expert_value,
+        scene_lengths,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        query_len=query_len,
+        scene_capacity=scene_capacity,
+        expert_len=expert_len,
+        scale=scale,
+        num_splits=num_splits,
+    )
+
+
 def build_custom_translation_table() -> dict:
     """Return the ``custom_translation_table`` for ``torch.onnx.export(dynamo=True)``.
 
@@ -1863,6 +1906,8 @@ def build_custom_translation_table() -> dict:
         _gather_nd_translation,
         torch.ops.trt.voxel_pool.default:
         _voxel_pool_translation,
+        torch.ops.trt.planner_attention.default:
+        _planner_attention_translation,
         torch.ops.trt_edgellm.int4_moe_plugin.default:
         _int4_moe_plugin_translation,
         torch.ops.trt_edgellm.Nvfp4MoePlugin.default:
