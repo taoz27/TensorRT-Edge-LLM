@@ -320,33 +320,38 @@ def ms_deformable_attn(value: torch.Tensor,
     """
     bs, _, num_heads, embed_dims = value.shape
     _, num_queries, _, _, num_points, _ = sampling_locations.shape
-    value_list = torch.split(value, [H_ * W_ for H_, W_ in spatial_shapes],
-                             dim=1)
-    sampling_grids = 2 * sampling_locations.to(torch.float32) - 1
+    # Camera-head-level major in one pass instead of a strided transpose per level:
+    # every per-level slice is then a contiguous (queries, points, 2) block, so the
+    # sampler reads whole sectors instead of one coordinate pair at a time.
+    sampling_grids = (2 * sampling_locations.to(torch.float32) -
+                      1).permute(0, 2, 3, 1, 4, 5)
+    # Same for the feature bank: token-major -> head/dim major, then each level
+    # is a contiguous (dims, height, width) block.
+    value_hd = value.permute(0, 2, 3, 1)
+    value_list = torch.split(value_hd, [H_ * W_ for H_, W_ in spatial_shapes],
+                             dim=3)
     sampling_value_list = []
     for level, (height, width) in enumerate(spatial_shapes):
-        value_l = value_list[level].flatten(2).transpose(1, 2).reshape(
-            bs * num_heads, embed_dims, height, width)
-        sampling_grid_l = sampling_grids[:, :, :,
-                                         level].transpose(1, 2).flatten(0, 1)
+        value_l = value_list[level].reshape(bs * num_heads, embed_dims, height,
+                                            width)
+        sampling_grid_l = sampling_grids[:, :, level].reshape(
+            bs * num_heads, num_queries, num_points, 2)
         sampling_value_list.append(
             F.grid_sample(value_l.to(torch.float32),
                           sampling_grid_l,
                           mode="bilinear",
                           padding_mode="zeros",
                           align_corners=False))
-    attention_weights = attention_weights.transpose(1, 2).reshape(
-        bs * num_heads, 1, num_queries,
-        len(spatial_shapes) * num_points)
+    attention_weights = attention_weights.to(torch.float32).permute(
+        0, 2, 3, 1, 4)
     # Reduce each level before adding them: the levels then never meet in a
     # concatenated tensor, so the compiler only has to reduce `num_points`
     # contiguous terms at a time instead of materialising the stack. The
     # weighted sum stays float32 like the interpolation it consumes.
     output = None
     for level, sampled in enumerate(sampling_value_list):
-        weight_l = attention_weights[:, :, :,
-                                      level * num_points:(level + 1) *
-                                      num_points]
+        weight_l = attention_weights[:, :, level].reshape(
+            bs * num_heads, 1, num_queries, num_points)
         term = (sampled * weight_l).sum(-1)
         output = term if output is None else output + term
     output = output.view(bs, num_heads * embed_dims, num_queries)
@@ -563,10 +568,14 @@ class SpatialCrossAttention(nn.Module):
 
         # The feature bank is (num_cams, level_total, bs, C); rebatch it into one
         # batch element per camera. Single-frame inference keeps bs == 1, so the
-        # camera axis is the batch axis on both sides of the attention.
+        # camera axis is already the batch axis and dropping the unit axis needs
+        # no transpose.
         cams, length, key_bs, _ = value.shape
-        value = value.permute(2, 0, 1, 3).reshape(key_bs * cams, length,
-                                                  self.embed_dims)
+        if key_bs == 1:
+            value = value.reshape(cams, length, self.embed_dims)
+        else:
+            value = value.permute(2, 0, 1, 3).reshape(key_bs * cams, length,
+                                                      self.embed_dims)
 
         attention = self.deformable_attention(query=queries,
                                               value=value,
